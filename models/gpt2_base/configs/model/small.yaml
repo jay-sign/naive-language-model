@@ -2,5 +2,5 @@ vocab_size: null
 
 emb_dim: 1024
 context_window: 256
-num_blocks: 24
-num_heads: 16
+num_blocks: 16
+num_heads: 8
