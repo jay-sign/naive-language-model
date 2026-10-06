@@ -11,6 +11,7 @@ from data import CausalLMDataset
 from model import Model
 from tokenizers import Tokenizer
 
+from omegaconf import OmegaConf
 from tqdm import tqdm
 import hydra
 
@@ -33,21 +34,76 @@ class Trainer:
         else:
             self.device = torch.device("cpu")
 
+        # Validate required paths
+        for key, path in [("tokenizer.path", self.config.tokenizer.path),
+                          ("train.dataset_path", self.config.train.dataset_path)]:
+            if not path or not os.path.exists(path):
+                raise FileNotFoundError(f"Missing or invalid '{key}': {path}")
+
         # Tokenizer (needed to set vocab_size)
         tokenizer = Tokenizer.from_file(self.config.tokenizer.path)
         self.config.model.vocab_size = tokenizer.get_vocab_size()
 
+        # Checkpointing
+        self.checkpoint_path = self.config.train.checkpoint_path
+        resume_from = self.config.train.resume_from
+        self.start_epoch = 0
+
+        checkpoint = None
+        if resume_from:
+            if not os.path.exists(resume_from):
+                raise FileNotFoundError(f"Checkpoint to resume from not found: {resume_from}")
+            checkpoint = torch.load(resume_from, map_location=self.device, weights_only=True)
+
         # Model
         model = Model(config=self.config.model).to(self.device)
-        model = torch.compile(model)
+
+        # Load weights before wrapping so DDP broadcasts the restored weights.
+        if checkpoint is not None:
+            model.load_state_dict(checkpoint["model"])
+
+        # Unwrapped model: used for saving so state_dict keys stay clean
+        # (no 'module.' from DDP or '_orig_mod.' from torch.compile).
+        self.raw_model = model
 
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
+
+        model = torch.compile(model)
 
         self.model = model
 
         # Optimizer
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=config.train.learning_rate)
+
+        if checkpoint is not None:
+            self.optimizer.load_state_dict(checkpoint["optimizer"])
+            self.start_epoch = checkpoint["epoch"] + 1
+            if self.is_master:
+                print(f"Resumed from {resume_from} (finished epoch {checkpoint['epoch'] + 1})")
+            del checkpoint
+
+    def save_checkpoint(self, epoch):
+        """Save model + optimizer state from rank 0 only."""
+        if not self.checkpoint_path or not self.is_master:
+            return
+
+        directory = os.path.dirname(self.checkpoint_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
+        state = {
+            "model": self.raw_model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "epoch": epoch,
+            "config": OmegaConf.to_container(self.config, resolve=True),
+        }
+
+        # Write to a temp file then rename, so an interrupted save never
+        # corrupts the previous checkpoint.
+        tmp_path = self.checkpoint_path + ".tmp"
+        torch.save(state, tmp_path)
+        os.replace(tmp_path, self.checkpoint_path)
 
     def loss_fn(self, preds, labels):
         return nn.functional.cross_entropy(preds, labels)
@@ -103,7 +159,7 @@ class Trainer:
 
         tqdm.format_interval = lambda t: f"{int(t)}s"
 
-        for epoch in range(self.config.train.epochs):
+        for epoch in range(self.start_epoch, self.config.train.epochs):
             if sampler is not None:
                 sampler.set_epoch(epoch)
 
@@ -122,6 +178,11 @@ class Trainer:
 
             if progress_bar is not None:
                 progress_bar.close()
+
+            # Save after every epoch (overwrites the previous checkpoint)
+            self.save_checkpoint(epoch)
+            if self.is_master and self.checkpoint_path:
+                print(f"Saved checkpoint to {self.checkpoint_path}")
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
 def main(config):

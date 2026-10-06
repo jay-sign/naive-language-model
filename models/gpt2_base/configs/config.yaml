@@ -11,13 +11,6 @@ defaults:
 tokenizer:
   path: null
 
-# Training
-train:
-  dataset_path: null
-  batch_size: 32
-  learning_rate: 3e-4
-  epochs: 1
-
 hydra:
   # Keep Hydra in the current directory
   run:
