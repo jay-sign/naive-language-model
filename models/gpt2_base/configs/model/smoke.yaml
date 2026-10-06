@@ -1,0 +1,6 @@
+vocab_size: null
+
+emb_dim: 768
+context_window: 128
+num_blocks: 8
+num_heads: 8

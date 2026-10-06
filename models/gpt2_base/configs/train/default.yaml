@@ -9,3 +9,7 @@ dataset_path: null
 # DataLoader
 num_workers: 4
 prefetch_factor: 2
+
+# Checkpointing
+checkpoint_path: checkpoints/model.pt   # null disables saving
+resume_from: null                           # path to a .pt file to resume from
