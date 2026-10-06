@@ -1,0 +1,11 @@
+# Training
+epochs: 1
+batch_size: 32
+learning_rate: 3e-4
+
+# Dataset
+dataset_path: null
+
+# DataLoader
+num_workers: 4
+prefetch_factor: 2

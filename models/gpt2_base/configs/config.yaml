@@ -1,0 +1,27 @@
+defaults:
+  - model: small
+  - train: default
+
+  # Disable Hydra's job logging
+  - override hydra/job_logging: disabled
+
+  - _self_
+
+# Tokenizer
+tokenizer:
+  path: null
+
+# Training
+train:
+  dataset_path: null
+  batch_size: 32
+  learning_rate: 3e-4
+  epochs: 1
+
+hydra:
+  # Keep Hydra in the current directory
+  run:
+    dir: .
+
+  # Don't create Hydra's .hydra metadata directory
+  output_subdir: null
