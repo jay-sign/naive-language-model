@@ -1,34 +1,39 @@
-# Training plan
-total_epochs: 1             # absolute target for this checkpoint lineage
-run_epochs: null            # additional epochs for this invocation; null = finish the plan
-batch_size: 32               # per GPU
+# Training budget
+total_steps: 100_000          # absolute optimizer-update target for this training lineage
+run_steps: null               # additional updates for this invocation; null = finish total_steps
+batch_size: 32                # per GPU
 seed: 1337
 
 # AdamW
-learning_rate: 3e-4          # peak learning rate
-min_lr: 3e-5                 # learning rate at the end of cooldown
-weight_decay: 0.1            # matrix weights only; norms and biases are excluded
+learning_rate: 3e-4           # peak learning rate
+min_lr: 3e-5                  # learning rate at the end of cooldown
+weight_decay: 0.1             # matrix weights only; norms and biases are excluded
 betas: [0.9, 0.95]
 
-# Learning-rate schedule: warmup -> stable -> optional cosine cooldown
+# Learning-rate schedule: warmup -> stable -> explicitly requested final cooldown
 warmup_steps: 500
-cooldown_steps: null         # set to N only when beginning the final N-step cooldown
+cooldown_steps: null          # set to N only when beginning the final N-step cooldown
 
 # Stability
-grad_clip_norm: 1.0          # null disables global gradient-norm clipping
+grad_clip_norm: 1.0           # null disables global gradient-norm clipping
 
 # Dataset
 dataset_path: null
-val_fraction: 0.01          # tail fraction held out for validation; 0 disables validation
+validation_split: 0.01        # fraction of data reserved for validation; 0 disables evaluation
+
+# Evaluation
+eval_every_steps: 500         # evaluate after every N optimizer updates
+eval_batches: 100             # null evaluates the entire validation split
 
 # DataLoader
 num_workers: 4
 prefetch_factor: 2
 
 # Logging
-log_interval: 10             # steps between GPU-synchronizing loss updates
+log_interval: 10              # steps between live loss updates
 
 # Checkpointing
-checkpoint_path: checkpoints/model.pt   # null disables saving
-best_checkpoint_path: checkpoints/best.pt  # lowest validation loss; null disables saving
-resume_from: null                           # path to a .pt file to resume from
+save_every_steps: 1_000                   # also save whenever this invocation ends
+checkpoint_path: checkpoints/latest.pt     # latest exact-resume state; null disables
+best_checkpoint_path: checkpoints/best.pt  # lowest validation loss; null disables
+resume_from: null                         # exact training-state checkpoint to resume

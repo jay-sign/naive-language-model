@@ -1,6 +1,8 @@
 import math
 import os
 import random
+from dataclasses import asdict, dataclass
+from itertools import islice
 
 import hydra
 import numpy as np
@@ -10,13 +12,50 @@ import torch.nn as nn
 from omegaconf import OmegaConf
 from tokenizers import Tokenizer
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, DistributedSampler, Subset
-# Selects the notebook widget renderer under Jupyter and the terminal renderer
-# elsewhere, with the same public tqdm API in both environments.
+from torch.utils.data import (
+    BatchSampler,
+    DataLoader,
+    DistributedSampler,
+    RandomSampler,
+    Sampler,
+    SequentialSampler,
+    Subset,
+)
 from tqdm.auto import tqdm
 
 from data import CausalLMDataset
 from model import Model
+
+
+@dataclass
+class TrainingState:
+    """Everything required to identify the next optimizer update."""
+
+    global_step: int = 0
+    epoch: int = 0
+    step_in_epoch: int = 0
+    best_val_loss: float = float("inf")
+    last_eval_step: int = 0
+    cooldown_start: int | None = None
+    cooldown_steps: int | None = None
+
+
+class ResumableBatchSampler(Sampler[list[int]]):
+    """Yield the full batches remaining in one deterministic epoch order."""
+
+    def __init__(self, sampler, batch_size, start_batch):
+        self.batches = BatchSampler(sampler, batch_size=batch_size, drop_last=True)
+        self.start_batch = start_batch
+        if not 0 <= start_batch <= len(self.batches):
+            raise ValueError(
+                f"start_batch must be in [0, {len(self.batches)}], got {start_batch}."
+            )
+
+    def __iter__(self):
+        return islice(iter(self.batches), self.start_batch, None)
+
+    def __len__(self):
+        return len(self.batches) - self.start_batch
 
 
 class Trainer:
@@ -38,23 +77,18 @@ class Trainer:
         tokenizer = Tokenizer.from_file(self.config.tokenizer.path)
         self.config.model.vocab_size = tokenizer.get_vocab_size()
 
-        self.checkpoint_path = self.cfg.checkpoint_path
-        self.best_checkpoint_path = self.cfg.best_checkpoint_path
-        self.start_epoch = 0
-        self.global_step = 0
-        self.best_val_loss = float("inf")
-        self.cooldown_start = None
-        self.cooldown_steps = None
+        self.state = TrainingState()
         self.steps_per_epoch = None
-        self.resumed_steps_per_epoch = None
         self.val_loader = None
+        self.resumed_steps_per_epoch = None
+        self.resumed_contract = None
 
         model = Model(config=self.config.model).to(self.device)
         self.raw_model = model
         self.optimizer = self._make_optimizer()
 
-        # Restoring before DDP lets DDP's initial broadcast distribute the
-        # restored model state from rank 0 to every worker.
+        # Restore before DDP so its initial broadcast shares rank 0's restored
+        # weights with every worker.
         self._resume_training()
 
         if self.is_distributed:
@@ -63,17 +97,18 @@ class Trainer:
                 device_ids=[self.local_rank],
                 output_device=self.local_rank,
             )
-
         self.model = torch.compile(model)
 
     # ------------------------------------------------------------------ #
-    # Setup and state
+    # Setup and resume
     # ------------------------------------------------------------------ #
     def _validate_config(self):
-        if self.cfg.total_epochs <= 0:
-            raise ValueError("train.total_epochs must be > 0.")
-        if self.cfg.run_epochs is not None and self.cfg.run_epochs <= 0:
-            raise ValueError("train.run_epochs must be null or > 0.")
+        if self.cfg.total_steps <= 0:
+            raise ValueError("train.total_steps must be > 0.")
+        if self.cfg.run_steps is not None and self.cfg.run_steps <= 0:
+            raise ValueError("train.run_steps must be null or > 0.")
+        if self.cfg.batch_size <= 0:
+            raise ValueError("train.batch_size must be > 0.")
         if self.cfg.learning_rate <= 0 or self.cfg.min_lr <= 0:
             raise ValueError("train.learning_rate and train.min_lr must be > 0.")
         if self.cfg.min_lr > self.cfg.learning_rate:
@@ -84,11 +119,28 @@ class Trainer:
             raise ValueError("train.cooldown_steps must be null or > 0.")
         if self.cfg.grad_clip_norm is not None and self.cfg.grad_clip_norm <= 0:
             raise ValueError("train.grad_clip_norm must be null or > 0.")
-        if not 0 <= self.cfg.val_fraction < 1:
-            raise ValueError("train.val_fraction must be in the range [0, 1).")
+        if not 0 <= self.cfg.validation_split < 1:
+            raise ValueError("train.validation_split must be in the range [0, 1).")
+        if self.cfg.eval_every_steps <= 0:
+            raise ValueError("train.eval_every_steps must be > 0.")
+        if self.cfg.eval_batches is not None and self.cfg.eval_batches <= 0:
+            raise ValueError("train.eval_batches must be null or > 0.")
+        if self.cfg.num_workers < 0:
+            raise ValueError("train.num_workers must be >= 0.")
+        if self.cfg.num_workers > 0 and self.cfg.prefetch_factor <= 0:
+            raise ValueError("train.prefetch_factor must be > 0 when workers are enabled.")
+        if self.cfg.log_interval <= 0:
+            raise ValueError("train.log_interval must be > 0.")
+        if self.cfg.save_every_steps <= 0:
+            raise ValueError("train.save_every_steps must be > 0.")
+        if self.cfg.checkpoint_path and self.cfg.best_checkpoint_path:
+            if os.path.abspath(self.cfg.checkpoint_path) == os.path.abspath(
+                self.cfg.best_checkpoint_path
+            ):
+                raise ValueError("Latest and best checkpoint paths must be different.")
 
     def _seed_fresh_process(self):
-        """Seed a new run; resumed runs replace this with checkpoint RNG state."""
+        """Seed a new run; a checkpoint replaces this state on resume."""
         seed = int(self.cfg.seed) + self.rank
         random.seed(seed)
         np.random.seed(seed)
@@ -106,10 +158,9 @@ class Trainer:
     def _make_optimizer(self):
         # Apply weight decay to matrix weights only. Biases and RMSNorm scales
         # are one-dimensional and should not be regularized this way.
-        parameters = [parameter for parameter in self.raw_model.parameters() if parameter.requires_grad]
-        decay = [parameter for parameter in parameters if parameter.dim() >= 2]
-        no_decay = [parameter for parameter in parameters if parameter.dim() < 2]
-
+        parameters = [p for p in self.raw_model.parameters() if p.requires_grad]
+        decay = [p for p in parameters if p.dim() >= 2]
+        no_decay = [p for p in parameters if p.dim() < 2]
         return torch.optim.AdamW(
             [
                 {"params": decay, "weight_decay": self.cfg.weight_decay},
@@ -129,35 +180,33 @@ class Trainer:
             raise FileNotFoundError(f"Checkpoint to resume from not found: {resume_from}")
 
         checkpoint = torch.load(resume_from, map_location=self.device, weights_only=True)
-        required_keys = {
+        required = {
             "model",
             "optimizer",
-            "epoch",
-            "global_step",
+            "state",
             "rng_states",
             "steps_per_epoch",
+            "resume_contract",
         }
-        missing_keys = required_keys.difference(checkpoint)
-        if missing_keys:
-            missing = ", ".join(sorted(missing_keys))
+        missing = required.difference(checkpoint)
+        if missing:
             raise ValueError(
-                f"Checkpoint predates resumable training state and cannot resume exactly; missing: {missing}."
+                "Checkpoint does not contain the state needed for an exact step resume; "
+                f"missing: {', '.join(sorted(missing))}."
             )
 
         self.raw_model.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
-        self.start_epoch = checkpoint["epoch"] + 1
-        self.global_step = checkpoint["global_step"]
-        self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
-        self.cooldown_start = checkpoint.get("cooldown_start")
-        self.cooldown_steps = checkpoint.get("cooldown_steps")
+        self.state = TrainingState(**checkpoint["state"])
         self.resumed_steps_per_epoch = checkpoint["steps_per_epoch"]
+        self.resumed_contract = checkpoint["resume_contract"]
         self._restore_rng_state(checkpoint["rng_states"])
 
         if self.is_master:
             print(
                 f"Resumed from {resume_from} "
-                f"(completed epoch {self.start_epoch}, step {self.global_step})."
+                f"(step {self.state.global_step:,}, epoch {self.state.epoch + 1}, "
+                f"batch {self.state.step_in_epoch:,})."
             )
 
     def _local_rng_state(self):
@@ -172,15 +221,6 @@ class Trainer:
             "torch": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state(self.device).cpu(),
         }
-
-    def _all_rng_states(self):
-        local_state = self._local_rng_state()
-        if not self.is_distributed:
-            return [local_state]
-
-        states = [None] * self.world_size
-        dist.all_gather_object(states, local_state)
-        return states
 
     def _restore_rng_state(self, states):
         if not isinstance(states, list) or len(states) != self.world_size:
@@ -200,102 +240,130 @@ class Trainer:
         torch.set_rng_state(state["torch"].cpu())
         torch.cuda.set_rng_state(state["cuda"].cpu(), device=self.device)
 
-    def save_checkpoint(self, path, epoch):
-        """Save an epoch-boundary checkpoint after collecting every rank's RNG."""
-        if not path:
+    def _resume_contract(self, dataset, train_set):
+        """Settings that would otherwise silently change a resumed update."""
+        return {
+            "num_tokens": dataset.corpus.num_tokens,
+            "num_samples": len(dataset),
+            "train_samples": len(train_set),
+            "context_window": self.config.model.context_window,
+            "batch_size": self.cfg.batch_size,
+            "world_size": self.world_size,
+            "seed": int(self.cfg.seed),
+            "model": OmegaConf.to_container(self.config.model, resolve=True),
+            "optimizer": {
+                "learning_rate": self.cfg.learning_rate,
+                "min_lr": self.cfg.min_lr,
+                "weight_decay": self.cfg.weight_decay,
+                "betas": list(self.cfg.betas),
+                "warmup_steps": self.cfg.warmup_steps,
+                "grad_clip_norm": self.cfg.grad_clip_norm,
+            },
+        }
+
+    def _validate_resume_contract(self, contract):
+        if self.resumed_contract is None:
             return
 
-        rng_states = self._all_rng_states()
-        if not self.is_master:
-            return
+        mismatches = [
+            f"{key}: checkpoint={self.resumed_contract.get(key)!r}, current={value!r}"
+            for key, value in contract.items()
+            if self.resumed_contract.get(key) != value
+        ]
+        if mismatches:
+            raise ValueError(
+                "Cannot resume exactly because the data-ordering contract changed:\n  - "
+                + "\n  - ".join(mismatches)
+            )
+        if self.resumed_steps_per_epoch != self.steps_per_epoch:
+            raise ValueError(
+                "Cannot resume exactly because steps_per_epoch changed "
+                f"(checkpoint={self.resumed_steps_per_epoch}, current={self.steps_per_epoch})."
+            )
+        if not 0 <= self.state.step_in_epoch < self.steps_per_epoch:
+            raise ValueError("Checkpoint has an invalid step_in_epoch for the current training data.")
 
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
+    def save_checkpoints(self, *, latest=False, best=False):
+        paths = []
+        if latest and self.cfg.checkpoint_path:
+            paths.append(self.cfg.checkpoint_path)
+        if best and self.cfg.best_checkpoint_path:
+            paths.append(self.cfg.best_checkpoint_path)
+        if not paths:
+            return []
 
-        state = {
+        local_rng_state = self._local_rng_state()
+        if self.is_distributed:
+            rng_states = [None] * self.world_size
+            dist.all_gather_object(rng_states, local_rng_state)
+        else:
+            rng_states = [local_rng_state]
+
+        checkpoint = {
             "model": self.raw_model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
-            "epoch": epoch,
-            "global_step": self.global_step,
-            "best_val_loss": self.best_val_loss,
-            "cooldown_start": self.cooldown_start,
-            "cooldown_steps": self.cooldown_steps,
+            "state": asdict(self.state),
             "steps_per_epoch": self.steps_per_epoch,
+            "resume_contract": self.resume_contract,
             "rng_states": rng_states,
             "config": OmegaConf.to_container(self.config, resolve=True),
         }
-
-        temporary_path = path + ".tmp"
-        torch.save(state, temporary_path)
-        os.replace(temporary_path, path)
+        if self.is_master:
+            for path in paths:
+                directory = os.path.dirname(path)
+                if directory:
+                    os.makedirs(directory, exist_ok=True)
+                temporary_path = path + ".tmp"
+                torch.save(checkpoint, temporary_path)
+                os.replace(temporary_path, path)
+        return paths
 
     # ------------------------------------------------------------------ #
     # Optimization
     # ------------------------------------------------------------------ #
     def _configure_cooldown(self):
-        """Start a final cooldown only when one is explicitly requested."""
         requested_steps = self.cfg.cooldown_steps
         if requested_steps is None:
-            if self.cooldown_start is not None:
+            if self.state.cooldown_start is not None:
                 raise ValueError(
-                    "The resumed checkpoint is already cooling down; keep train.cooldown_steps unchanged."
+                    "The resumed checkpoint is already cooling down; "
+                    "keep train.cooldown_steps unchanged."
                 )
             return
 
-        if self.cooldown_start is None:
-            self.cooldown_start = max(self.global_step, self.cfg.warmup_steps)
-            self.cooldown_steps = int(requested_steps)
-        elif self.cooldown_steps != requested_steps:
-            raise ValueError(
-                "train.cooldown_steps cannot change after a cooldown has started."
+        if self.state.cooldown_start is None:
+            self.state.cooldown_start = max(
+                self.state.global_step,
+                self.cfg.warmup_steps,
             )
+            self.state.cooldown_steps = int(requested_steps)
+        elif self.state.cooldown_steps != requested_steps:
+            raise ValueError("train.cooldown_steps cannot change after a cooldown has started.")
 
-    def learning_rate_at(self, step):
+    def get_learning_rate(self, step):
         """Warm up, hold the peak rate, then optionally cosine-cool down."""
         if step < self.cfg.warmup_steps:
             return self.cfg.learning_rate * (step + 1) / max(1, self.cfg.warmup_steps)
-
-        if self.cooldown_start is None or step < self.cooldown_start:
+        if self.state.cooldown_start is None or step < self.state.cooldown_start:
             return self.cfg.learning_rate
 
-        progress = min(1.0, (step - self.cooldown_start) / self.cooldown_steps)
+        progress = min(
+            1.0,
+            (step - self.state.cooldown_start) / self.state.cooldown_steps,
+        )
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.cfg.min_lr + (self.cfg.learning_rate - self.cfg.min_lr) * cosine
 
-    def _set_learning_rate(self):
-        learning_rate = self.learning_rate_at(self.global_step)
-        for group in self.optimizer.param_groups:
-            group["lr"] = learning_rate
-        return learning_rate
-
     @staticmethod
     def _format_learning_rate(learning_rate):
-        """Keep a small progress bar readable without hiding LR precision."""
         return f"{learning_rate:.2e}".replace("e-0", "e-").replace("e+0", "e+")
 
-    def _progress_bar(self, epoch, total_steps):
-        """Create one calm, adaptive progress display for terminals and notebooks."""
-        return tqdm(
-            total=total_steps,
-            desc=f"E{epoch + 1}/{self.cfg.total_epochs}",
-            # Keep metrics before the flexible-width bar. On narrow terminals
-            # tqdm reduces the bar before it truncates them.
-            bar_format="{desc} {postfix} {percentage:3.0f}%|{bar}| "
-            "{n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
-            unit="step",
-            unit_scale=True,
-            dynamic_ncols=True,
-            mininterval=0.5,
-            smoothing=0.1,
-            colour="green",
-            leave=True,
-        )
-
     def train_step(self, x, y):
-        learning_rate = self._set_learning_rate()
-        self.optimizer.zero_grad(set_to_none=True)
+        learning_rate = self.get_learning_rate(self.state.global_step)
+        for group in self.optimizer.param_groups:
+            group["lr"] = learning_rate
 
+        self.optimizer.zero_grad(set_to_none=True)
         logits = self.model(x)
         loss = nn.functional.cross_entropy(
             logits.reshape(-1, logits.shape[-1]),
@@ -303,33 +371,67 @@ class Trainer:
         )
         loss.backward()
 
-        grad_norm = None
         if self.cfg.grad_clip_norm is not None:
-            grad_norm = nn.utils.clip_grad_norm_(
+            nn.utils.clip_grad_norm_(
                 self.raw_model.parameters(),
                 max_norm=self.cfg.grad_clip_norm,
                 error_if_nonfinite=True,
             )
-
         self.optimizer.step()
-        self.global_step += 1
-        return loss.detach(), learning_rate, grad_norm
+        return loss.detach(), learning_rate
 
     # ------------------------------------------------------------------ #
     # Data and evaluation
     # ------------------------------------------------------------------ #
-    def make_loader(self, dataset, *, shuffle, drop_last):
-        sampler = None
+    def make_train_loader(self, dataset, *, epoch=None, start_batch=None):
+        epoch = self.state.epoch if epoch is None else epoch
+        start_batch = self.state.step_in_epoch if start_batch is None else start_batch
+
         if self.is_distributed:
-            # Avoid duplicate validation samples. At most world_size - 1
-            # samples are omitted when the split is not evenly divisible.
             sampler = DistributedSampler(
                 dataset,
                 num_replicas=self.world_size,
                 rank=self.rank,
-                shuffle=shuffle,
+                shuffle=True,
+                seed=int(self.cfg.seed),
                 drop_last=True,
             )
+            sampler.set_epoch(epoch)
+        else:
+            generator = torch.Generator()
+            generator.manual_seed(int(self.cfg.seed) + epoch)
+            sampler = RandomSampler(dataset, generator=generator)
+
+        batch_sampler = ResumableBatchSampler(
+            sampler,
+            batch_size=self.cfg.batch_size,
+            start_batch=start_batch,
+        )
+        worker_kwargs = {}
+        if self.cfg.num_workers > 0:
+            worker_kwargs = {
+                "prefetch_factor": self.cfg.prefetch_factor,
+                "persistent_workers": True,
+            }
+        return DataLoader(
+            dataset,
+            batch_sampler=batch_sampler,
+            num_workers=self.cfg.num_workers,
+            pin_memory=True,
+            **worker_kwargs,
+        )
+
+    def make_validation_loader(self, dataset):
+        if self.is_distributed:
+            sampler = DistributedSampler(
+                dataset,
+                num_replicas=self.world_size,
+                rank=self.rank,
+                shuffle=False,
+                drop_last=True,
+            )
+        else:
+            sampler = SequentialSampler(dataset)
 
         worker_kwargs = {}
         if self.cfg.num_workers > 0:
@@ -337,14 +439,12 @@ class Trainer:
                 "prefetch_factor": self.cfg.prefetch_factor,
                 "persistent_workers": True,
             }
-
         return DataLoader(
             dataset,
             batch_size=self.cfg.batch_size,
-            shuffle=shuffle and sampler is None,
             sampler=sampler,
+            drop_last=False,
             num_workers=self.cfg.num_workers,
-            drop_last=drop_last,
             pin_memory=True,
             **worker_kwargs,
         )
@@ -354,9 +454,30 @@ class Trainer:
         """Return token-weighted validation loss, averaged across all ranks."""
         self.model.eval()
         totals = torch.zeros(2, device=self.device, dtype=torch.float64)
+        max_batches = self.cfg.eval_batches
+        total_batches = (
+            len(self.val_loader)
+            if max_batches is None
+            else min(max_batches, len(self.val_loader))
+        )
+        progress_bar = None
+        if self.is_master:
+            progress_bar = tqdm(
+                total=total_batches,
+                desc="Validate",
+                unit="batch",
+                dynamic_ncols=True,
+                mininterval=0.5,
+                smoothing=0.1,
+                colour="blue",
+                leave=False,
+                position=1,
+            )
 
         try:
-            for x, y in self.val_loader:
+            for batch_index, (x, y) in enumerate(self.val_loader):
+                if batch_index == total_batches:
+                    break
                 x = x.to(self.device, non_blocking=True)
                 y = y.to(self.device, non_blocking=True)
                 logits = self.model(x)
@@ -367,29 +488,35 @@ class Trainer:
                 )
                 totals[0] += loss_sum
                 totals[1] += y.numel()
+                if progress_bar is not None:
+                    progress_bar.update(1)
 
             if self.is_distributed:
                 dist.all_reduce(totals, op=dist.ReduceOp.SUM)
-
             if totals[1].item() == 0:
                 raise RuntimeError("Validation loader produced no tokens.")
             return (totals[0] / totals[1]).item()
         finally:
+            if progress_bar is not None:
+                progress_bar.close()
             self.model.train()
 
-    def run_validation(self, epoch):
+    def run_validation(self):
         val_loss = self.evaluate()
-        improved = val_loss < self.best_val_loss
-
+        improved = val_loss < self.state.best_val_loss
+        self.state.last_eval_step = self.state.global_step
         if improved:
-            self.best_val_loss = val_loss
-            self.save_checkpoint(self.best_checkpoint_path, epoch)
+            self.state.best_val_loss = val_loss
 
         if self.is_master:
-            message = f"Validation loss: {val_loss:.4f} (perplexity: {math.exp(min(val_loss, 20)):.2f})"
+            message = (
+                f"Step {self.state.global_step:,} · val_loss={val_loss:.4f} · "
+                f"perplexity={math.exp(min(val_loss, 20)):.2f}"
+            )
             if improved:
-                message += "  * new best"
+                message += " · best"
             print(message)
+        return improved
 
     # ------------------------------------------------------------------ #
     # Training loop
@@ -399,100 +526,134 @@ class Trainer:
             path=self.cfg.dataset_path,
             context_window=self.config.model.context_window,
         )
-        num_val = int(len(dataset) * self.cfg.val_fraction)
-        if self.cfg.val_fraction and num_val == 0:
-            raise ValueError("Validation split is empty; increase val_fraction or use more data.")
+        num_val = int(len(dataset) * self.cfg.validation_split)
+        if self.cfg.validation_split and num_val == 0:
+            raise ValueError(
+                "Validation split is empty; increase validation_split or use more data."
+            )
 
         train_set = Subset(dataset, range(0, len(dataset) - num_val))
         val_set = Subset(dataset, range(len(dataset) - num_val, len(dataset))) if num_val else None
-        train_loader = self.make_loader(train_set, shuffle=True, drop_last=True)
-        self.val_loader = self.make_loader(val_set, shuffle=False, drop_last=False) if val_set else None
+        self.steps_per_epoch = len(self.make_train_loader(train_set, epoch=0, start_batch=0))
+        if self.steps_per_epoch == 0:
+            raise ValueError(
+                "Training loader has no complete batches; lower batch_size or use more data."
+            )
 
-        if len(train_loader) == 0:
-            raise ValueError("Training loader has no complete batches; lower batch_size or use more data.")
+        self.val_loader = self.make_validation_loader(val_set) if val_set else None
         if self.val_loader is not None and len(self.val_loader) == 0:
             if self.is_master:
-                print("Validation split is too small for the number of DDP ranks; skipping validation.")
+                print("Validation split is too small for the number of DDP ranks; disabling validation.")
             self.val_loader = None
 
-        self.steps_per_epoch = len(train_loader)
-        if (
-            self.resumed_steps_per_epoch is not None
-            and self.resumed_steps_per_epoch != self.steps_per_epoch
-        ):
-            raise ValueError(
-                "The resumed run has a different number of training steps per epoch. "
-                "Keep the dataset, batch size, and world size unchanged for an exact resume."
-            )
-        if self.resumed_steps_per_epoch is not None:
-            expected_step = self.start_epoch * self.steps_per_epoch
-            if self.global_step != expected_step:
-                raise ValueError(
-                    "Checkpoint global_step is inconsistent with its completed epoch count; "
-                    "only epoch-boundary checkpoints can resume this trainer exactly."
-                )
-
+        self.resume_contract = self._resume_contract(dataset, train_set)
+        self._validate_resume_contract(self.resume_contract)
         self._configure_cooldown()
-        if self.start_epoch >= self.cfg.total_epochs:
+
+        if self.state.global_step >= self.cfg.total_steps:
             if self.is_master:
-                print(f"Training is already complete at epoch {self.start_epoch}/{self.cfg.total_epochs}.")
+                print(
+                    f"Training is already complete at step {self.state.global_step:,}/"
+                    f"{self.cfg.total_steps:,}."
+                )
             return
 
-        if self.cfg.run_epochs is None:
-            end_epoch = self.cfg.total_epochs
+        if self.cfg.run_steps is None:
+            run_end_step = self.cfg.total_steps
         else:
-            end_epoch = min(self.start_epoch + self.cfg.run_epochs, self.cfg.total_epochs)
+            run_end_step = min(
+                self.state.global_step + self.cfg.run_steps,
+                self.cfg.total_steps,
+            )
 
         if self.is_master:
+            tokens_per_step = (self.cfg.batch_size * self.world_size * self.config.model.context_window)
             print(
-                f"Training epochs {self.start_epoch + 1}–{end_epoch} of {self.cfg.total_epochs} "
-                f"({len(train_loader):,} steps/epoch, starting at step {self.global_step:,})."
+                f"Training steps {self.state.global_step + 1:,}–{run_end_step:,} of "
+                f"{self.cfg.total_steps:,} ({tokens_per_step:,} tokens/step, "
+                f"{self.steps_per_epoch:,} steps/epoch)."
             )
-            if self.cooldown_start is not None:
+            if self.val_loader is not None:
+                scope = (
+                    "all validation batches"
+                    if self.cfg.eval_batches is None
+                    else f"up to {self.cfg.eval_batches:,} validation batches"
+                )
+                print(f"Validation: every {self.cfg.eval_every_steps:,} steps, {scope}.")
+            if self.state.cooldown_start is not None:
                 print(
-                    f"Cooldown: step {self.cooldown_start:,} → "
-                    f"{self.cooldown_start + self.cooldown_steps:,}."
+                    f"Cooldown: step {self.state.cooldown_start:,} → "
+                    f"{self.state.cooldown_start + self.state.cooldown_steps:,}."
                 )
 
-        for epoch in range(self.start_epoch, end_epoch):
-            if isinstance(train_loader.sampler, DistributedSampler):
-                train_loader.sampler.set_epoch(epoch)
-
+        while self.state.global_step < run_end_step:
+            train_loader = self.make_train_loader(train_set)
             progress_bar = None
             if self.is_master:
-                progress_bar = self._progress_bar(epoch, len(train_loader))
-
-            for step_in_epoch, (x, y) in enumerate(train_loader):
-                loss, learning_rate, grad_norm = self.train_step(
-                    x.to(self.device, non_blocking=True),
-                    y.to(self.device, non_blocking=True),
+                progress_bar = tqdm(
+                    total=self.steps_per_epoch,
+                    initial=self.state.step_in_epoch,
+                    desc=f"E{self.state.epoch + 1}",
+                    bar_format="{desc} {postfix} {percentage:3.0f}%|{bar}| "
+                    "{n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
+                    unit="step",
+                    unit_scale=True,
+                    dynamic_ncols=True,
+                    mininterval=0.5,
+                    smoothing=0.1,
+                    colour="green",
+                    leave=True,
                 )
 
-                if self.is_master:
-                    progress_bar.update(1)
-                    if (
-                        self.global_step % self.cfg.log_interval == 0
-                        or step_in_epoch + 1 == len(train_loader)
-                    ):
-                        # Keep the always-useful metrics on one line. The bar
-                        # contracts to fit the terminal instead of truncating LR.
-                        metrics = (
-                            f"lr={self._format_learning_rate(learning_rate)} "
-                            f"loss={loss.item():.4f}"
+            try:
+                for x, y in train_loader:
+                    loss, learning_rate = self.train_step(
+                        x.to(self.device, non_blocking=True),
+                        y.to(self.device, non_blocking=True),
+                    )
+                    self.state.global_step += 1
+                    self.state.step_in_epoch += 1
+                    epoch_finished = self.state.step_in_epoch == self.steps_per_epoch
+                    if epoch_finished:
+                        self.state.epoch += 1
+                        self.state.step_in_epoch = 0
+
+                    if progress_bar is not None:
+                        progress_bar.update(1)
+                        if self.state.global_step % self.cfg.log_interval == 0:
+                            progress_bar.set_postfix_str(
+                                f"steps: {self.state.global_step:,}/{self.cfg.total_steps:,} "
+                                f"lr={self._format_learning_rate(learning_rate)} "
+                                f"loss={loss.item():.4f}"
+                            )
+
+                    should_evaluate = (
+                        self.val_loader is not None
+                        and self.state.global_step != self.state.last_eval_step
+                        and (
+                            self.state.global_step % self.cfg.eval_every_steps == 0
+                            or self.state.global_step == self.cfg.total_steps
                         )
-                        progress_bar.set_postfix_str(metrics)
+                    )
+                    improved = self.run_validation() if should_evaluate else False
+                    should_save = (
+                        self.state.global_step % self.cfg.save_every_steps == 0
+                        or self.state.global_step == run_end_step
+                        or self.state.global_step == self.cfg.total_steps
+                    )
+                    saved_paths = self.save_checkpoints(
+                        latest=should_save,
+                        best=improved,
+                    )
+                    if self.is_master:
+                        for path in saved_paths:
+                            print(f"Saved checkpoint to {path}")
 
-            if progress_bar is not None:
-                progress_bar.close()
-
-            # All checkpoints occur after a complete epoch. A resume always
-            # begins at the same data boundary as an uninterrupted run.
-            if self.val_loader is not None:
-                self.run_validation(epoch)
-
-            self.save_checkpoint(self.checkpoint_path, epoch)
-            if self.is_master and self.checkpoint_path:
-                print(f"Saved checkpoint to {self.checkpoint_path}")
+                    if self.state.global_step == run_end_step or epoch_finished:
+                        break
+            finally:
+                if progress_bar is not None:
+                    progress_bar.close()
 
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
