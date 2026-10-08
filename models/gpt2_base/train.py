@@ -11,7 +11,9 @@ from omegaconf import OmegaConf
 from tokenizers import Tokenizer
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, Subset
-from tqdm import tqdm
+# Selects the notebook widget renderer under Jupyter and the terminal renderer
+# elsewhere, with the same public tqdm API in both environments.
+from tqdm.auto import tqdm
 
 from data import CausalLMDataset
 from model import Model
@@ -267,6 +269,29 @@ class Trainer:
             group["lr"] = learning_rate
         return learning_rate
 
+    @staticmethod
+    def _format_learning_rate(learning_rate):
+        """Keep a small progress bar readable without hiding LR precision."""
+        return f"{learning_rate:.2e}".replace("e-0", "e-").replace("e+0", "e+")
+
+    def _progress_bar(self, epoch, total_steps):
+        """Create one calm, adaptive progress display for terminals and notebooks."""
+        return tqdm(
+            total=total_steps,
+            desc=f"E{epoch + 1}/{self.cfg.total_epochs}",
+            # Keep metrics before the flexible-width bar. On narrow terminals
+            # tqdm reduces the bar before it truncates them.
+            bar_format="{desc} {postfix} {percentage:3.0f}%|{bar}| "
+            "{n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
+            unit="step",
+            unit_scale=True,
+            dynamic_ncols=True,
+            mininterval=0.5,
+            smoothing=0.1,
+            colour="green",
+            leave=True,
+        )
+
     def train_step(self, x, y):
         learning_rate = self._set_learning_rate()
         self.optimizer.zero_grad(set_to_none=True)
@@ -429,21 +454,13 @@ class Trainer:
                     f"{self.cooldown_start + self.cooldown_steps:,}."
                 )
 
-        tqdm.format_interval = lambda seconds: f"{int(seconds)}s"
         for epoch in range(self.start_epoch, end_epoch):
             if isinstance(train_loader.sampler, DistributedSampler):
                 train_loader.sampler.set_epoch(epoch)
 
             progress_bar = None
             if self.is_master:
-                progress_bar = tqdm(
-                    total=len(train_loader),
-                    desc=f"Epoch {epoch + 1}/{self.cfg.total_epochs}",
-                    bar_format="{desc}:{percentage:3.0f}%|{bar}|  {n_fmt}/{total_fmt} "
-                    "[{elapsed} < {remaining}, {rate_inv_fmt}{postfix}]",
-                    unit="step",
-                    colour="green",
-                )
+                progress_bar = self._progress_bar(epoch, len(train_loader))
 
             for step_in_epoch, (x, y) in enumerate(train_loader):
                 loss, learning_rate, grad_norm = self.train_step(
@@ -457,9 +474,12 @@ class Trainer:
                         self.global_step % self.cfg.log_interval == 0
                         or step_in_epoch + 1 == len(train_loader)
                     ):
-                        metrics = f"loss: {loss.item():.4f}, lr: {learning_rate:.2e}"
-                        if grad_norm is not None:
-                            metrics += f", gnorm: {grad_norm.item():.2f}"
+                        # Keep the always-useful metrics on one line. The bar
+                        # contracts to fit the terminal instead of truncating LR.
+                        metrics = (
+                            f"lr={self._format_learning_rate(learning_rate)} "
+                            f"loss={loss.item():.4f}"
+                        )
                         progress_bar.set_postfix_str(metrics)
 
             if progress_bar is not None:
