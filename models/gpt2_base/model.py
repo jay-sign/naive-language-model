@@ -1,5 +1,44 @@
 import torch
 import torch.nn as nn
+import math
+
+
+class RotaryEmbedding(nn.Module):
+    """Apply rotary position embeddings to query and key head vectors."""
+
+    def __init__(self, head_dim, theta=10_000.0):
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError("RoPE requires an even attention head dimension.")
+        if theta <= 0:
+            raise ValueError("rope_theta must be > 0.")
+
+        frequencies = torch.arange(0, head_dim, 2, dtype=torch.float32)
+        inv_freq = 1.0 / (theta ** (frequencies / head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    @staticmethod
+    def _rotate_half(x):
+        even, odd = x[..., 0::2], x[..., 1::2]
+        return torch.stack((-odd, even), dim=-1).flatten(-2)
+
+    def forward(self, q, k, position_offset=0):
+        sequence_length = q.shape[-2]
+        positions = torch.arange(
+            position_offset,
+            position_offset + sequence_length,
+            device=q.device,
+            dtype=self.inv_freq.dtype,
+        )
+        angles = torch.outer(positions, self.inv_freq)
+        cos = angles.cos().repeat_interleave(2, dim=-1).to(dtype=q.dtype)
+        sin = angles.sin().repeat_interleave(2, dim=-1).to(dtype=q.dtype)
+
+        # Broadcast [T, D] position factors over [B, H, T, D].
+        cos = cos.unsqueeze(0).unsqueeze(0)
+        sin = sin.unsqueeze(0).unsqueeze(0)
+        return q * cos + self._rotate_half(q) * sin, k * cos + self._rotate_half(k) * sin
+
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
@@ -9,22 +48,16 @@ class CausalSelfAttention(nn.Module):
 
         self.num_heads = config.num_heads
         self.head_dim = config.emb_dim // config.num_heads
+        self.rope = RotaryEmbedding(self.head_dim, theta=config.rope_theta)
 
         # Compute Q, K and V in one matrix multiplication.
-        self.qkv = nn.Linear(
-            config.emb_dim,
-            3 * config.emb_dim,
-            bias=False
-        )
+        self.qkv = nn.Linear(config.emb_dim, 3 * config.emb_dim, bias=False)
 
         # Mix information from all heads.
-        self.proj = nn.Linear(
-            config.emb_dim,
-            config.emb_dim,
-            bias=False
-        )
+        self.proj = nn.Linear(config.emb_dim, config.emb_dim, bias=False)
+        self.proj._residual = True
 
-    def forward(self, x):
+    def forward(self, x, cache=None, position_offset=0):
         B, T, C = x.shape
 
         # (B, T, C) -> (B, T, 3C)
@@ -32,24 +65,32 @@ class CausalSelfAttention(nn.Module):
 
         # (B, T, 3C)
         # -> (B, T, 3, H, D)
-        qkv = qkv.view(
-            B, T,
-            3,
-            self.num_heads,
-            self.head_dim
-        )
+        qkv = qkv.view(B, T, 3, self.num_heads, self.head_dim)
 
         # (B, T, 3, H, D)
         # -> (3, B, H, T, D)
         qkv = qkv.permute(2, 0, 3, 1, 4)
 
         Q, K, V = qkv.unbind(0)
+        Q, K = self.rope(Q, K, position_offset=position_offset)
 
-        # Optimized causal scaled dot-product attention.
-        out = nn.functional.scaled_dot_product_attention(
-            Q, K, V,
-            is_causal=True
-        )
+        if cache is not None:
+            cached_K, cached_V = cache
+
+            # Append the new K/V to the existing cache.
+            K = torch.cat([cached_K, K], dim=2)
+            V = torch.cat([cached_V, V], dim=2)
+
+            # During cached generation, Q contains only the new
+            # token(s), so there are no future tokens to mask.
+            is_causal = False
+
+        else:
+            # Normal training / first prompt pass.
+            is_causal = True
+
+        # Optimized scaled dot-product attention.
+        out = nn.functional.scaled_dot_product_attention(Q, K, V, is_causal=is_causal)
 
         # (B, H, T, D) -> (B, T, H, D)
         out = out.transpose(1, 2)
@@ -57,35 +98,57 @@ class CausalSelfAttention(nn.Module):
         # (B, T, H, D) -> (B, T, C)
         out = out.contiguous().view(B, T, C)
 
-        return self.proj(out)
+        out = self.proj(out)
 
+        # The updated cache contains every K/V seen so far.
+        new_cache = (K, V)
+
+        return out, new_cache
+
+class SwiGLU(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        # 3 projections, no biases needed
+        self.gate = nn.Linear(config.emb_dim, config.ffn_hidden_dim, bias=False)  # W_gate
+        self.up  = nn.Linear(config.emb_dim, config.ffn_hidden_dim, bias=False)  # W_up
+        self.down = nn.Linear(config.ffn_hidden_dim, config.emb_dim, bias=False)  # W_down
+        self.down._residual = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # F.silu(gate) * up creates the gated feature map
+        gated = nn.functional.silu(self.gate(x)) * self.up(x)
+        # Project back down to model dimension
+        return self.down(gated)
 
 class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
 
-        self.norm_0 = nn.LayerNorm(self.config.emb_dim)
-
+        self.norm_0 = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
         self.attn = CausalSelfAttention(config)
+        self.norm_1 = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
+        self.ffn = SwiGLU(config)
 
-        self.norm_1 = nn.LayerNorm(self.config.emb_dim)
-
-        self.ffn = nn.Sequential(
-            nn.Linear(self.config.emb_dim, self.config.emb_dim * 4),
-            nn.GELU(),
-            nn.Linear(self.config.emb_dim * 4, self.config.emb_dim)
+    def forward(self, x, cache=None, position_offset=0):
+        # Attention
+        attn_out, new_cache = self.attn(
+            self.norm_0(x),
+            cache=cache,
+            position_offset=position_offset,
         )
+        x = x + attn_out
 
-    def forward(self, x):
-        x = x + self.attn(self.norm_0(x))
+        # Feed-forward network
         x = x + self.ffn(self.norm_1(x))
-        return x
+
+        return x, new_cache
 
 
 class Model(nn.Module):
     def __init__(self, config):
         super().__init__()
+
         if config.vocab_size is None:
             raise ValueError(
                 "vocab_size is missing. Set it from the tokenizer before creating the model."
@@ -94,22 +157,27 @@ class Model(nn.Module):
         self.config = config
 
         self.tok_emb = nn.Embedding(self.config.vocab_size, self.config.emb_dim)
-        self.pos_emb = nn.Embedding(self.config.context_window, self.config.emb_dim)
 
         self.blocks = nn.ModuleList([Block(self.config) for i in range(self.config.num_blocks)])
 
-        self.norm = nn.LayerNorm(self.config.emb_dim)
+        self.norm = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
 
-        self.out = nn.Linear(self.config.emb_dim, self.config.vocab_size)
+        self.out = nn.Linear(self.config.emb_dim, self.config.vocab_size, bias=False)
 
-        # Weight sharing
+        # Weight sharing between token embedding and output projection.
         self.tok_emb.weight = self.out.weight
 
         self.apply(self._init_weights)
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            # Layers that project back into the residual stream get a
+            # smaller std so the residual variance stays controlled.
+            std = 0.02
+            if getattr(module, "_residual", False):
+                std /= math.sqrt(2 * self.config.num_blocks)
+
+            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
 
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
@@ -117,40 +185,143 @@ class Model(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, x):
-        assert x.shape[-1] <= self.config.context_window, \
-            f"Sequence length {x.shape[-1]} exceeds context window {self.config.context_window}"
 
-        tok_emb = self.tok_emb(x)
-        pos_emb = self.pos_emb(torch.arange(0, x.shape[-1], device=x.device))
+    def forward(self, x, cache=None, use_cache=False):
+        B, T = x.shape
 
-        x = tok_emb + pos_emb
+        # Number of tokens already stored in the cache.
+        if cache is None:
+            position_offset = 0
+        else:
+            position_offset = cache[0][0].shape[2]
 
-        for block in self.blocks:
-            x = block(x)
+        # RoPE can represent arbitrary positions, but the trained model still
+        # has a fixed context budget for attention and KV-cache memory.
+        sequence_length = position_offset + T
+        if sequence_length > self.config.context_window:
+            raise ValueError(
+                f"Sequence length {sequence_length} exceeds context window "
+                f"{self.config.context_window}."
+            )
+
+        x = self.tok_emb(x)
+
+        # Transformer blocks.
+        new_cache = []
+        for block_idx, block in enumerate(self.blocks):
+            block_cache = None
+
+            if cache is not None:
+                block_cache = cache[block_idx]
+
+            x, updated_cache = block(
+                x,
+                cache=block_cache,
+                position_offset=position_offset,
+            )
+
+            if use_cache:
+                new_cache.append(updated_cache)
 
         x = self.norm(x)
+
+        # Vocabulary logits.
         x = self.out(x)
+
+        if use_cache:
+            return x, new_cache
+
         return x
+
+    def generate(self, texts: list[str], tokenizer, max_output_tokens=64, temperature= 1,  top_k=64, stream=False):
+        device = self.tok_emb.weight.device
+
+        tokens = torch.tensor([seq.ids for seq in tokenizer.encode_batch(texts)], dtype=torch.long, device=device)
+
+        if tokens.shape[1] > self.config.context_window:
+            raise ValueError(f"Prompt length ({tokens.shape[1]}) exceeds " f"context window ({self.config.context_window}).")
+
+        if stream:
+            print(texts[0], end="")
+
+        # # Special token used to stop generation.
+        # eos_token_id = tokenizer.token_to_id("<|endoftext|>")
+
+        with torch.inference_mode():
+            # Prefill
+            logits, cache = self(tokens, use_cache=True)
+
+            # We only care about the logits for the final prompt token.
+            logits = logits[:, -1, :]
+
+            for _ in range(max_output_tokens):
+                    # Temperature
+                    logits = logits / temperature
+
+                    # Top-K
+                    logits, top_k_indices = torch.topk(logits, k=top_k, dim=-1)
+
+                    # Convert logits into probabilities
+                    probs = torch.softmax(logits, dim=-1)
+
+                    # Sample an index inside the Top-K list
+                    sampled_idx = torch.multinomial(probs, num_samples=1)
+
+                    # Convert Top-K index -> actual vocabulary ID
+                    new_token = top_k_indices.gather(dim=-1, index=sampled_idx)
+
+                    if stream:
+                        print(tokenizer.decode(list(new_token[0]), skip_special_tokens=False),end="")
+
+                    # Adding to output
+                    tokens = torch.cat([tokens, new_token], dim=-1)
+
+                    # Generating new token
+                    logits, cache = self(new_token, cache=cache, use_cache=True)
+
+                    # We only need the logits for the new token.
+                    logits = logits[:, -1, :]
+
+        return tokens
+
+    def load(self, weight_path):
+        checkpoint = torch.load(weight_path, weights_only=True, map_location=self.tok_emb.weight.device)
+        self.load_state_dict(checkpoint['model'])
+        print("Model loaded!")
+
+    def print_parameters(self):
+        """Print total and trainable parameter counts."""
+
+        def format_count(n):
+            for unit in ["", "K", "M", "B", "T"]:
+                if n < 1000:
+                    return f"{n:.2f}{unit}"
+                n /= 1000
+
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+        print(f"Total parameters:     {format_count(total):>10}")
+        print(f"Trainable parameters: {format_count(trainable):>10}")
 
 if __name__ == "__main__":
     import time
-    import hydra
+    from omegaconf import OmegaConf
+    from tokenizers import Tokenizer
 
-    @hydra.main(config_path="configs", config_name="config", version_base=None)
-    def main(config):
-        device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
 
-        config = config.model
-        config.vocab_size = 10_257
+    tokenizer = Tokenizer.from_file("datasets/fineweb-edu-100M/tokenizer.json")
+    config = OmegaConf.load("configs/model/small.yaml")
+    config.vocab_size = tokenizer.get_vocab_size()
 
-        model = Model(config).to(device)
-        # model = torch.compile(model)
+    model = Model(config).to(device)
+    print(model.config)
+    model.print_parameters()
 
-        s = time.time()
-        test_input = torch.randint(0, config.vocab_size, (4, config.context_window)).to(device)
-        preds = model.forward(test_input)
-        print(f"done in {time.time() - s:.4f}s")
-        print(preds.shape)
+    model = torch.compile(model)
 
-    main()
+    text ='''This is'''
+
+    output = model.generate([text], tokenizer, temperature=2, max_output_tokens=1024, stream=True)
+    print(output.shape)
