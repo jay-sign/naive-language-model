@@ -1,3 +1,4 @@
+import math
 import os
 
 import torch
@@ -5,7 +6,7 @@ import torch.nn as nn
 import torch.distributed as dist
 
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DistributedSampler, DataLoader
+from torch.utils.data import DistributedSampler, DataLoader, Subset
 
 from data import CausalLMDataset
 from model import Model
@@ -40,25 +41,25 @@ class Trainer:
 
         # Checkpointing
         self.checkpoint_path = self.config.train.checkpoint_path
-        resume_from = self.config.train.resume_from
+        self.best_checkpoint_path = self.config.train.best_checkpoint_path
         self.start_epoch = 0
-
-        checkpoint = None
-        if resume_from:
-            if not os.path.exists(resume_from):
-                raise FileNotFoundError(f"Checkpoint to resume from not found: {resume_from}")
-            checkpoint = torch.load(resume_from, map_location=self.device, weights_only=True)
+        self.best_val_loss = float("inf")
+        self.val_loader = None
 
         # Model
         model = Model(config=self.config.model).to(self.device)
-
-        # Load weights before wrapping so DDP broadcasts the restored weights.
-        if checkpoint is not None:
-            model.load_state_dict(checkpoint["model"])
-
-        # Unwrapped model: used for saving so state_dict keys stay clean
-        # (no 'module.' from DDP or '_orig_mod.' from torch.compile).
         self.raw_model = model
+
+        # The optimizer owns the same parameter objects as raw_model, before
+        # DDP and torch.compile wrap it.
+        self.optimizer = torch.optim.AdamW(
+            self.raw_model.parameters(),
+            lr=config.train.learning_rate,
+        )
+
+        # Restore before DDP so its initial parameter broadcast distributes the
+        # restored weights to every rank.
+        self._resume_training()
 
         if self.is_distributed:
             model = DDP(
@@ -71,22 +72,39 @@ class Trainer:
 
         self.model = model
 
-        # Optimizer
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=config.train.learning_rate)
-
-        if checkpoint is not None:
-            self.optimizer.load_state_dict(checkpoint["optimizer"])
-            self.start_epoch = checkpoint["epoch"] + 1
-            if self.is_master:
-                print(f"Resumed from {resume_from} (finished epoch {checkpoint['epoch'] + 1})")
-            del checkpoint
-
-    def save_checkpoint(self, epoch):
-        """Save model + optimizer state from rank 0 only."""
-        if not self.checkpoint_path or not self.is_master:
+    def _resume_training(self):
+        """Restore model, optimizer, and epoch state when resume_from is set."""
+        resume_from = self.config.train.resume_from
+        if not resume_from:
             return
 
-        directory = os.path.dirname(self.checkpoint_path)
+        if not os.path.exists(resume_from):
+            raise FileNotFoundError(
+                f"Checkpoint to resume from not found: {resume_from}"
+            )
+
+        checkpoint = torch.load(
+            resume_from,
+            map_location=self.device,
+            weights_only=True,
+        )
+        self.raw_model.load_state_dict(checkpoint["model"])
+        self.optimizer.load_state_dict(checkpoint["optimizer"])
+        self.start_epoch = checkpoint["epoch"] + 1
+        self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
+
+        if self.is_master:
+            print(
+                f"Resumed from {resume_from} "
+                f"(finished epoch {self.start_epoch})"
+            )
+
+    def save_checkpoint(self, path, epoch):
+        """Save model + optimizer state from rank 0 only."""
+        if not path or not self.is_master:
+            return
+
+        directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
 
@@ -94,17 +112,51 @@ class Trainer:
             "model": self.raw_model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "epoch": epoch,
+            "best_val_loss": self.best_val_loss,
             "config": OmegaConf.to_container(self.config, resolve=True),
         }
 
         # Write to a temp file then rename, so an interrupted save never
         # corrupts the previous checkpoint.
-        tmp_path = self.checkpoint_path + ".tmp"
+        tmp_path = path + ".tmp"
         torch.save(state, tmp_path)
-        os.replace(tmp_path, self.checkpoint_path)
+        os.replace(tmp_path, path)
 
     def loss_fn(self, preds, labels):
         return nn.functional.cross_entropy(preds, labels)
+
+    def make_loader(self, dataset, *, shuffle, drop_last):
+        """Build a train or validation loader with DDP-safe sampling."""
+        sampler = None
+        if self.is_distributed:
+            # Do not pad the validation set with duplicate samples. At most
+            # world_size - 1 samples are omitted when its size is uneven.
+            sampler = DistributedSampler(
+                dataset,
+                num_replicas=self.world_size,
+                rank=self.rank,
+                shuffle=shuffle,
+                drop_last=True,
+            )
+
+        num_workers = self.config.train.num_workers
+        worker_kwargs = {}
+        if num_workers > 0:
+            worker_kwargs = {
+                "prefetch_factor": self.config.train.prefetch_factor,
+                "persistent_workers": True,
+            }
+
+        return DataLoader(
+            dataset,
+            batch_size=self.config.train.batch_size,
+            shuffle=shuffle and sampler is None,
+            sampler=sampler,
+            num_workers=num_workers,
+            drop_last=drop_last,
+            pin_memory=True,
+            **worker_kwargs,
+        )
 
     def step(self, x, y):
 
@@ -130,44 +182,87 @@ class Trainer:
 
         return loss
 
+    @torch.inference_mode()
+    def evaluate(self):
+        """Return token-weighted validation loss, averaged across all ranks."""
+        self.model.eval()
+        totals = torch.zeros(2, device=self.device, dtype=torch.float64)
+
+        try:
+            for x, y in self.val_loader:
+                x = x.to(self.device, non_blocking=True)
+                y = y.to(self.device, non_blocking=True)
+                logits = self.model(x)
+
+                # Sum per-token NLL first, then divide once. This keeps a
+                # smaller final batch from receiving disproportionate weight.
+                loss_sum = nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    y.reshape(-1),
+                    reduction="sum",
+                )
+                totals[0] += loss_sum
+                totals[1] += y.numel()
+
+            if self.is_distributed:
+                dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+
+            if totals[1].item() == 0:
+                raise RuntimeError("Validation loader produced no tokens.")
+
+            return (totals[0] / totals[1]).item()
+        finally:
+            self.model.train()
+
+    def run_validation(self, epoch):
+        """Evaluate at an epoch boundary and save a new best checkpoint."""
+        val_loss = self.evaluate()
+        improved = val_loss < self.best_val_loss
+
+        if improved:
+            self.best_val_loss = val_loss
+            self.save_checkpoint(self.best_checkpoint_path, epoch)
+
+        if self.is_master:
+            message = (
+                f"Validation loss: {val_loss:.4f} "
+                f"(perplexity: {math.exp(min(val_loss, 20)):.2f})"
+            )
+            if improved:
+                message += "  * new best"
+            print(message)
+
     def run(self):
         dataset = CausalLMDataset(path=self.config.train.dataset_path,
                                   context_window=self.config.model.context_window)
-        sampler = None
+        val_fraction = self.config.train.val_fraction
+        if not 0 <= val_fraction < 1:
+            raise ValueError("val_fraction must be in the range [0, 1).")
 
-        if self.is_distributed:
-            sampler = DistributedSampler(
-                dataset,
-                num_replicas=self.world_size,
-                rank=self.rank,
-                shuffle=True,
-                drop_last=True
-            )
+        num_val = int(len(dataset) * val_fraction)
+        if val_fraction and num_val == 0:
+            raise ValueError("Validation split is empty; increase val_fraction or use more data.")
 
-        num_workers = self.config.train.num_workers
-        worker_kwargs = {}
-        if num_workers > 0:
-            worker_kwargs = {
-                "prefetch_factor": self.config.train.prefetch_factor,
-                "persistent_workers": True,
-            }
-
-        loader = DataLoader(
-            dataset,
-            batch_size=self.config.train.batch_size,
-            shuffle=(sampler is None),
-            sampler=sampler,
-            num_workers=num_workers,
-            drop_last=True,
-            pin_memory=True,
-            **worker_kwargs,
+        train_set = Subset(dataset, range(0, len(dataset) - num_val))
+        val_set = Subset(dataset, range(len(dataset) - num_val, len(dataset))) if num_val else None
+        loader = self.make_loader(train_set, shuffle=True, drop_last=True)
+        self.val_loader = (
+            self.make_loader(val_set, shuffle=False, drop_last=False)
+            if val_set is not None else None
         )
+
+        if len(loader) == 0:
+            raise ValueError("Training loader has no complete batches; lower batch_size or use more data.")
+        if self.val_loader is not None and len(self.val_loader) == 0:
+            if self.is_master:
+                print("Validation split is too small for the number of DDP ranks; skipping validation.")
+            self.val_loader = None
 
         tqdm.format_interval = lambda t: f"{int(t)}s"
 
         for epoch in range(self.start_epoch, self.config.train.epochs):
-            if sampler is not None:
-                sampler.set_epoch(epoch)
+            if isinstance(loader.sampler, DistributedSampler):
+                loader.sampler.set_epoch(epoch)
 
             progress_bar = None
             if self.is_master:
@@ -189,8 +284,13 @@ class Trainer:
             if progress_bar is not None:
                 progress_bar.close()
 
-            # Save after every epoch (overwrites the previous checkpoint)
-            self.save_checkpoint(epoch)
+            # Evaluate and checkpoint only after a completed epoch, so every
+            # saved checkpoint resumes at a well-defined data boundary.
+            if self.val_loader is not None:
+                self.run_validation(epoch)
+
+            # Save after every epoch (overwrites the previous checkpoint).
+            self.save_checkpoint(self.checkpoint_path, epoch)
             if self.is_master and self.checkpoint_path:
                 print(f"Saved checkpoint to {self.checkpoint_path}")
 
