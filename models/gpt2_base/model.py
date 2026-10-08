@@ -125,22 +125,22 @@ class Block(nn.Module):
         super().__init__()
         self.config = config
 
-        self.norm_0 = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
+        self.attn_norm = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
         self.attn = CausalSelfAttention(config)
-        self.norm_1 = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
+        self.ffn_norm = nn.RMSNorm(self.config.emb_dim, eps=1e-6)
         self.ffn = SwiGLU(config)
 
     def forward(self, x, cache=None, position_offset=0):
         # Attention
         attn_out, new_cache = self.attn(
-            self.norm_0(x),
+            self.attn_norm(x),
             cache=cache,
             position_offset=position_offset,
         )
         x = x + attn_out
 
         # Feed-forward network
-        x = x + self.ffn(self.norm_1(x))
+        x = x + self.ffn(self.ffn_norm(x))
 
         return x, new_cache
 
