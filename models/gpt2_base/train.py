@@ -1,11 +1,9 @@
 import math
 import os
-import random
 from dataclasses import asdict, dataclass
 from itertools import islice
 
 import hydra
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -142,8 +140,6 @@ class Trainer:
     def _seed_fresh_process(self):
         """Seed a new run; a checkpoint replaces this state on resume."""
         seed = int(self.cfg.seed) + self.rank
-        random.seed(seed)
-        np.random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed(seed)
 
@@ -209,34 +205,36 @@ class Trainer:
                 f"batch {self.state.step_in_epoch:,})."
             )
 
-    def _local_rng_state(self):
-        numpy_state = np.random.get_state()
-        return {
-            "python": random.getstate(),
-            "numpy_name": numpy_state[0],
-            "numpy_keys": torch.from_numpy(numpy_state[1].copy()),
-            "numpy_position": int(numpy_state[2]),
-            "numpy_has_gauss": int(numpy_state[3]),
-            "numpy_cached_gaussian": float(numpy_state[4]),
-            "torch": torch.get_rng_state(),
-            "cuda": torch.cuda.get_rng_state(self.device).cpu(),
-        }
+    def _rng_states(self):
+        """Collect each rank's Torch RNG state with NCCL tensor collectives.
+
+        ``all_gather_object`` serializes arbitrary Python objects and fails on
+        Kaggle's current PyTorch/Python combination. Torch and CUDA RNG states
+        are fixed-size byte tensors, so native ``all_gather`` is the correct
+        distributed primitive.
+        """
+        cpu_state = torch.get_rng_state().to(self.device)
+        cuda_state = torch.cuda.get_rng_state(self.device).to(self.device)
+
+        if not self.is_distributed:
+            return [{"torch": cpu_state.cpu(), "cuda": cuda_state.cpu()}]
+
+        cpu_states = [torch.empty_like(cpu_state) for _ in range(self.world_size)]
+        cuda_states = [torch.empty_like(cuda_state) for _ in range(self.world_size)]
+        dist.all_gather(cpu_states, cpu_state)
+        dist.all_gather(cuda_states, cuda_state)
+        return [
+            {"torch": rank_cpu.cpu(), "cuda": rank_cuda.cpu()}
+            for rank_cpu, rank_cuda in zip(cpu_states, cuda_states)
+        ]
 
     def _restore_rng_state(self, states):
         if not isinstance(states, list) or len(states) != self.world_size:
             raise ValueError("Checkpoint RNG state does not match the current world size.")
 
         state = states[self.rank]
-        random.setstate(state["python"])
-        np.random.set_state(
-            (
-                state["numpy_name"],
-                state["numpy_keys"].cpu().numpy().astype(np.uint32, copy=False),
-                state["numpy_position"],
-                state["numpy_has_gauss"],
-                state["numpy_cached_gaussian"],
-            )
-        )
+        if not {"torch", "cuda"}.issubset(state):
+            raise ValueError("Checkpoint RNG state is missing Torch or CUDA state.")
         torch.set_rng_state(state["torch"].cpu())
         torch.cuda.set_rng_state(state["cuda"].cpu(), device=self.device)
 
@@ -292,20 +290,13 @@ class Trainer:
         if not paths:
             return []
 
-        local_rng_state = self._local_rng_state()
-        if self.is_distributed:
-            rng_states = [None] * self.world_size
-            dist.all_gather_object(rng_states, local_rng_state)
-        else:
-            rng_states = [local_rng_state]
-
         checkpoint = {
             "model": self.raw_model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "state": asdict(self.state),
             "steps_per_epoch": self.steps_per_epoch,
             "resume_contract": self.resume_contract,
-            "rng_states": rng_states,
+            "rng_states": self._rng_states(),
             "config": OmegaConf.to_container(self.config, resolve=True),
         }
         if self.is_master:
@@ -470,7 +461,7 @@ class Trainer:
                 mininterval=0.5,
                 smoothing=0.1,
                 colour="blue",
-                leave=False,
+                leave=True,
                 position=1,
             )
 
@@ -603,6 +594,7 @@ class Trainer:
                     smoothing=0.1,
                     colour="green",
                     leave=True,
+                    position=1
                 )
 
             try:
