@@ -1,6 +1,8 @@
 vocab_size: null
 
 emb_dim: 768
+ffn_hidden_dim: 2048
 context_window: 128
 num_blocks: 8
 num_heads: 8
+rope_theta: 10000.0
