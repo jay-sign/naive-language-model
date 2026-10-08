@@ -23,7 +23,7 @@ validation_split: 0.01        # fraction of data reserved for validation; 0 disa
 
 # Evaluation
 eval_every_steps: 500         # evaluate after every N optimizer updates
-eval_batches: 100             # null evaluates the entire validation split
+eval_batches: 50             # null evaluates the entire validation split
 
 # DataLoader
 num_workers: 4
