@@ -16,7 +16,7 @@ from tqdm import tqdm
 import hydra
 
 class Trainer:
-    def __init__(self, config):
+    def __init__(self, config, device):
         self.config = config
 
         # Distributed environment
@@ -24,15 +24,9 @@ class Trainer:
         self.world_size = int(os.getenv("WORLD_SIZE", 1))
         self.local_rank = int(os.getenv("LOCAL_RANK", 0))
 
-        self.is_distributed = self.world_size > 1
+        self.is_distributed = dist.is_initialized()
         self.is_master = self.rank == 0
-
-        # Device
-        if torch.cuda.is_available():
-            self.device = torch.device(f"cuda:{self.local_rank}")
-            torch.cuda.set_device(self.local_rank)
-        else:
-            self.device = torch.device("cpu")
+        self.device = device
 
         # Validate required paths
         for key, path in [("tokenizer.path", self.config.tokenizer.path),
@@ -67,7 +61,11 @@ class Trainer:
         self.raw_model = model
 
         if self.is_distributed:
-            model = DDP(model, device_ids=[self.local_rank])
+            model = DDP(
+                model,
+                device_ids=[self.local_rank],
+                output_device=self.local_rank,
+            )
 
         model = torch.compile(model)
 
@@ -146,16 +144,24 @@ class Trainer:
                 drop_last=True
             )
 
-        loader = DataLoader(dataset,
-                            batch_size=self.config.train.batch_size,
-                            shuffle=(sampler is None),
-                            sampler=sampler,
-                            num_workers=self.config.train.num_workers,
-                            drop_last=True,
-                            prefetch_factor=self.config.train.prefetch_factor,
-                            persistent_workers=True,
-                            pin_memory=torch.cuda.is_available()
-                            )
+        num_workers = self.config.train.num_workers
+        worker_kwargs = {}
+        if num_workers > 0:
+            worker_kwargs = {
+                "prefetch_factor": self.config.train.prefetch_factor,
+                "persistent_workers": True,
+            }
+
+        loader = DataLoader(
+            dataset,
+            batch_size=self.config.train.batch_size,
+            shuffle=(sampler is None),
+            sampler=sampler,
+            num_workers=num_workers,
+            drop_last=True,
+            pin_memory=True,
+            **worker_kwargs,
+        )
 
         tqdm.format_interval = lambda t: f"{int(t)}s"
 
@@ -169,12 +175,16 @@ class Trainer:
                                     bar_format="{desc}:{percentage:3.0f}%|{bar}|  {n_fmt}/{total_fmt} [{elapsed} < {remaining}, {rate_inv_fmt}{postfix}]",
                                     unit='step', colour='green')
 
-            for x, y in loader:
+            for step_in_epoch, (x, y) in enumerate(loader):
                 loss = self.step(x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True))
 
                 if self.is_master:
                     progress_bar.update(1)
-                    progress_bar.set_postfix_str(f"loss: {loss:.4f}")
+                    # Converting a CUDA tensor to a Python value synchronizes the
+                    # device, so do it only at the configured logging interval.
+                    if ((step_in_epoch + 1) % self.config.train.log_interval == 0
+                            or step_in_epoch + 1 == len(loader)):
+                        progress_bar.set_postfix_str(f"loss: {loss.item():.4f}")
 
             if progress_bar is not None:
                 progress_bar.close()
@@ -186,16 +196,31 @@ class Trainer:
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
 def main(config):
+    if not torch.cuda.is_available():
+        raise RuntimeError("This trainer requires CUDA, but no CUDA device is available.")
+
     world_size = int(os.getenv("WORLD_SIZE", 1))
+    local_rank = int(os.getenv("LOCAL_RANK", 0))
+
+    if local_rank < 0 or local_rank >= torch.cuda.device_count():
+        raise RuntimeError(
+            f"LOCAL_RANK={local_rank} does not identify an available CUDA device "
+            f"(found {torch.cuda.device_count()})."
+        )
+
+    device = torch.device("cuda", local_rank)
+    # Set the device before NCCL creates the process group.
+    torch.cuda.set_device(device)
 
     if world_size > 1:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", device_id=device)
 
-    trainer = Trainer(config)
-    trainer.run()
-
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    try:
+        trainer = Trainer(config, device)
+        trainer.run()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 if __name__ == "__main__":
     main()
