@@ -1,6 +1,6 @@
 # Training budget
 total_steps: 100_000          # absolute optimizer-update target for this training lineage
-run_steps: null               # additional updates for this invocation; null = finish total_steps
+run_steps: 10_000             # updates to run now; null = continue until total_steps
 batch_size: 32                # per GPU
 seed: 1337
 
@@ -33,7 +33,7 @@ prefetch_factor: 2
 log_interval: 10              # steps between live loss updates
 
 # Checkpointing
-save_every_steps: 1_000                   # also save whenever this invocation ends
+save_every_steps: 10_000                   # also save whenever this invocation ends
 checkpoint_path: checkpoints/latest.pt     # latest exact-resume state; null disables
 best_checkpoint_path: checkpoints/best.pt  # lowest validation loss; null disables
-resume_from: null                         # exact training-state checkpoint to resume
+resume_from: null                          # exact training-state checkpoint to resume
