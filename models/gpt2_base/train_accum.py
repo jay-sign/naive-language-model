@@ -63,9 +63,10 @@ class Trainer:
             checkpoint = torch.load(resume_from, map_location=self.device, weights_only=True)
 
             state_dict = checkpoint.get("state") if isinstance(checkpoint.get("state"), dict) else checkpoint
-            self.global_step = state_dict.get("global_step", 0)
-            self.start_epoch = state_dict.get("epoch", 0)
-            self.best_val_loss = state_dict.get("best_val_loss", float("inf"))
+            reset_step = getattr(self.cfg, "reset_step", False)
+            self.global_step = 0 if reset_step else state_dict.get("global_step", 0)
+            self.start_epoch = 0 if reset_step else state_dict.get("epoch", 0)
+            self.best_val_loss = float("inf") if reset_step else state_dict.get("best_val_loss", float("inf"))
 
         # Model
         model = Model(config=self.config.model).to(self.device)
