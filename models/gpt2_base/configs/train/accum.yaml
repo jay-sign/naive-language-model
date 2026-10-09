@@ -21,6 +21,7 @@ save_every_steps: 250            # Save checkpoint every 250 steps (125M tokens)
 checkpoint_path: checkpoints/latest.pt
 best_checkpoint_path: checkpoints/best.pt
 resume_from: null
+reset_step: false                # If true, reset step counter to 0 when resuming weights
 
 # DataLoader
 num_workers: 4

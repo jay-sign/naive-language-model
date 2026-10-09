@@ -19,6 +19,7 @@ save_every_steps: 10_000        # save latest checkpoint every N steps
 checkpoint_path: checkpoints/latest.pt
 best_checkpoint_path: checkpoints/best.pt
 resume_from: null
+reset_step: false                # If true, reset step counter to 0 when resuming weights
 
 # DataLoader
 num_workers: 4
