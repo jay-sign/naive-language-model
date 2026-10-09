@@ -16,7 +16,7 @@ from model import Model
 
 
 class Trainer:
-    def __init__(self, config):
+    def __init__(self, config, device=None):
         self.config = config
         self.cfg = config.train
 
@@ -28,7 +28,9 @@ class Trainer:
         self.is_master = self.rank == 0
 
         # Device
-        if torch.cuda.is_available():
+        if device is not None:
+            self.device = device
+        elif torch.cuda.is_available():
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.cuda.set_device(self.local_rank)
         else:
@@ -138,8 +140,11 @@ class Trainer:
         self.model.eval()
         total_loss = torch.zeros(1, device=self.device)
         total_tokens = torch.zeros(1, device=self.device)
+        max_batches = getattr(self.cfg, "eval_batches", None)
 
-        for x, y in val_loader:
+        for i, (x, y) in enumerate(val_loader):
+            if max_batches is not None and i >= max_batches:
+                break
             x = x.to(self.device, non_blocking=True)
             y = y.to(self.device, non_blocking=True)
             B, T = x.shape
@@ -262,24 +267,26 @@ class Trainer:
 
         eval_every = getattr(self.cfg, "eval_every_steps", 500)
         save_every = getattr(self.cfg, "save_every_steps", 1000)
-        epochs = math.ceil(total_steps / len(train_loader))
 
-        tqdm.format_interval = lambda t: f"{int(t)}s"
+        progress_bar = None
+        if self.is_master:
+            progress_bar = tqdm(
+                total=total_steps,
+                initial=self.global_step,
+                desc=f"Epoch {self.start_epoch + 1}",
+                bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_inv_fmt}{postfix}]",
+                unit="step",
+                colour="green",
+                dynamic_ncols=True,
+            )
 
         epoch = self.start_epoch
         while self.global_step < total_steps:
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
 
-            progress_bar = None
-            if self.is_master:
-                progress_bar = tqdm(
-                    total=len(train_loader),
-                    desc=f"Epoch {epoch + 1}/{epochs}",
-                    bar_format="{desc}:{percentage:3.0f}%|{bar}|  {n_fmt}/{total_fmt} [{elapsed} < {remaining}, {rate_inv_fmt}{postfix}]",
-                    unit="step",
-                    colour="green",
-                )
+            if self.is_master and progress_bar is not None:
+                progress_bar.set_description_str(f"Epoch {epoch + 1}")
 
             for x, y in train_loader:
                 if self.global_step >= total_steps:
@@ -295,7 +302,7 @@ class Trainer:
 
                 if self.is_master and progress_bar is not None:
                     progress_bar.update(1)
-                    progress_bar.set_postfix_str(f"loss: {loss:.4f}")
+                    progress_bar.set_postfix_str(f"loss: {loss.item():.4f}")
 
                 # Periodic evaluation
                 if val_loader is not None and (
@@ -321,23 +328,40 @@ class Trainer:
                     if self.is_master and self.checkpoint_path:
                         print(f"Saved latest checkpoint to {self.checkpoint_path}")
 
-            if progress_bar is not None:
-                progress_bar.close()
-
             epoch += 1
+
+        if progress_bar is not None:
+            progress_bar.close()
 
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
 def main(config):
     world_size = int(os.getenv("WORLD_SIZE", 1))
+    local_rank = int(os.getenv("LOCAL_RANK", 0))
+
+    if torch.cuda.is_available():
+        if local_rank < 0 or local_rank >= torch.cuda.device_count():
+            raise RuntimeError(
+                f"LOCAL_RANK={local_rank} does not identify an available CUDA device "
+                f"(found {torch.cuda.device_count()})."
+            )
+        device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+
     if world_size > 1:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(
+            backend="nccl" if torch.cuda.is_available() else "gloo",
+            device_id=device if torch.cuda.is_available() else None,
+        )
 
-    trainer = Trainer(config)
-    trainer.run()
-
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    try:
+        trainer = Trainer(config, device)
+        trainer.run()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ validation_split: 0.01        # fraction of data reserved for validation (0 disa
 
 # Periodic Evaluation & Checkpointing
 eval_every_steps: 500         # evaluate on validation set every N steps
+eval_batches: 50              # limit batches per eval run to avoid stalling (null = full split)
 save_every_steps: 10_000        # save latest checkpoint every N steps
 checkpoint_path: checkpoints/latest.pt
 best_checkpoint_path: checkpoints/best.pt
