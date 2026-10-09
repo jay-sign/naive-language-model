@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import math
 import os
 
@@ -314,7 +315,7 @@ class Trainer:
 
                 # DDP optimization: skip gradient sync over NCCL during intermediate micro-steps
                 is_accumulating = (micro_step + 1) % self.grad_accum_steps != 0
-                sync_context = self.model.no_sync() if (self.is_distributed and is_accumulating) else torch.nullcontext()
+                sync_context = self.model.no_sync() if (self.is_distributed and is_accumulating) else nullcontext()
 
                 with sync_context:
                     preds = self.model(x.to(self.device, non_blocking=True))
