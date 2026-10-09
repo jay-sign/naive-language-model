@@ -233,16 +233,16 @@ class Model(nn.Module):
 
         return x
 
-    def generate(self, texts: list[str], tokenizer, max_output_tokens=64, temperature= 1,  top_k=64, stream=False):
+    def generate(self, text: str, tokenizer, max_output_tokens=64, temperature= 1,  top_k=64, stream=False):
         device = self.tok_emb.weight.device
 
-        tokens = torch.tensor([seq.ids for seq in tokenizer.encode_batch(texts)], dtype=torch.long, device=device)
+        tokens = torch.tensor([tokenizer.encode(text).ids], dtype=torch.long, device=device)
 
         if tokens.shape[1] > self.config.context_window:
             raise ValueError(f"Prompt length ({tokens.shape[1]}) exceeds " f"context window ({self.config.context_window}).")
 
         if stream:
-            print(texts[0], end="")
+            print(text, end="")
 
         # # Special token used to stop generation.
         # eos_token_id = tokenizer.token_to_id("<|endoftext|>")
@@ -254,7 +254,7 @@ class Model(nn.Module):
             # We only care about the logits for the final prompt token.
             logits = logits[:, -1, :]
 
-            for _ in range(max_output_tokens):
+            while tokens.shape[1]<=self.config.context_window -1:
                     # Temperature
                     logits = logits / temperature
 
@@ -282,7 +282,7 @@ class Model(nn.Module):
                     # We only need the logits for the new token.
                     logits = logits[:, -1, :]
 
-        return tokens
+        return tokenizer.decode(tokens[0].tolist(), skip_special_tokens=False)
 
     def load(self, weight_path):
         checkpoint = torch.load(weight_path, weights_only=True, map_location=self.tok_emb.weight.device)
@@ -311,17 +311,18 @@ if __name__ == "__main__":
 
     device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
 
-    tokenizer = Tokenizer.from_file("datasets/fineweb-edu-100M/tokenizer.json")
+    tokenizer = Tokenizer.from_file("tokenizer.json")
     config = OmegaConf.load("configs/model/small.yaml")
     config.vocab_size = tokenizer.get_vocab_size()
 
     model = Model(config).to(device)
+    model.load("datasets/fineweb-edu-100M/model_v1.pt")
     print(model.config)
     model.print_parameters()
 
     model = torch.compile(model)
 
-    text ='''This is'''
+    text = '''Once upon a time, there was a village'''
 
-    output = model.generate([text], tokenizer, temperature=2, max_output_tokens=1024, stream=True)
-    print(output.shape)
+    output = model.generate(text, tokenizer, max_output_tokens=1024, stream=True)
+    print("\n", len(output))
