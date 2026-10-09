@@ -75,8 +75,7 @@ class Trainer:
         self.raw_model = model
 
         # Compile before DDP (recommended by PyTorch)
-        if hasattr(torch, "compile"):
-            model = torch.compile(model)
+        model = torch.compile(model)
 
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
@@ -84,11 +83,7 @@ class Trainer:
         self.model = model
 
         # Optimizer (gradient decay removed as requested)
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=self.cfg.learning_rate,
-            weight_decay=0.0,
-        )
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate)
 
         if checkpoint is not None and "optimizer" in checkpoint:
             try:
