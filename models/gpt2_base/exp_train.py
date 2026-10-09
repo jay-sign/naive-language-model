@@ -126,11 +126,10 @@ class Trainer:
 
         self.optimizer.zero_grad(set_to_none=True)
 
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_available()):
-            preds = self.model(x)
-            preds = preds.reshape(B * T, preds.shape[-1])
-            labels = y.view(B * T)
-            loss = self.loss_fn(preds, labels)
+        preds = self.model(x)
+        preds = preds.reshape(B * T, preds.shape[-1])
+        labels = y.view(B * T)
+        loss = self.loss_fn(preds, labels)
 
         loss.backward()
 
@@ -149,9 +148,8 @@ class Trainer:
             x = x.to(self.device, non_blocking=True)
             y = y.to(self.device, non_blocking=True)
             B, T = x.shape
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_available()):
-                preds = self.model(x)
-                loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.view(B * T))
+            preds = self.model(x)
+            loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.view(B * T))
             tokens = y.numel()
             total_loss += loss.detach() * tokens
             total_tokens += tokens
@@ -269,29 +267,24 @@ class Trainer:
 
         eval_every = getattr(self.cfg, "eval_every_steps", 500)
         save_every = getattr(self.cfg, "save_every_steps", 1000)
+        epochs = math.ceil(total_steps / len(train_loader))
 
-        if self.is_master:
-            tokens_per_step = self.cfg.batch_size * self.world_size * self.config.model.context_window
-            print(
-                f"Training from step {self.global_step + 1:,} to {total_steps:,} "
-                f"({tokens_per_step:,} tokens/step, ~{len(train_loader):,} steps/epoch)"
-            )
-
-        progress_bar = None
-        if self.is_master:
-            progress_bar = tqdm(
-                total=total_steps,
-                initial=self.global_step,
-                desc="Training",
-                bar_format="{desc}: {percentage:3.0f}%|{bar}|  {n_fmt}/{total_fmt} [{elapsed} < {remaining}, {rate_fmt}{postfix}]",
-                unit="step",
-                colour="green",
-            )
+        tqdm.format_interval = lambda t: f"{int(t)}s"
 
         epoch = self.start_epoch
         while self.global_step < total_steps:
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
+
+            progress_bar = None
+            if self.is_master:
+                progress_bar = tqdm(
+                    total=len(train_loader),
+                    desc=f"Epoch {epoch + 1}/{epochs}",
+                    bar_format="{desc}:{percentage:3.0f}%|{bar}|  {n_fmt}/{total_fmt} [{elapsed} < {remaining}, {rate_inv_fmt}{postfix}]",
+                    unit="step",
+                    colour="green",
+                )
 
             for x, y in train_loader:
                 if self.global_step >= total_steps:
@@ -307,7 +300,7 @@ class Trainer:
 
                 if self.is_master and progress_bar is not None:
                     progress_bar.update(1)
-                    progress_bar.set_postfix_str(f"epoch: {epoch + 1}, loss: {loss.item():.4f}, lr: {lr:.2e}")
+                    progress_bar.set_postfix_str(f"loss: {loss:.4f}")
 
                 # Periodic evaluation
                 if val_loader is not None and (
@@ -333,10 +326,10 @@ class Trainer:
                     if self.is_master and self.checkpoint_path:
                         print(f"Saved latest checkpoint to {self.checkpoint_path}")
 
-            epoch += 1
+            if progress_bar is not None:
+                progress_bar.close()
 
-        if progress_bar is not None:
-            progress_bar.close()
+            epoch += 1
 
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
