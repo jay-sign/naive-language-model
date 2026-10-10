@@ -77,16 +77,16 @@ class Trainer:
         # Keep unwrapped reference for clean checkpoints (no DDP / compile prefixes)
         self.raw_model = model
 
-        # Compile before DDP (recommended by PyTorch)
-        model = torch.compile(model)
-
+        # DDP first, then compile
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
+
+        model = torch.compile(model)
 
         self.model = model
 
         # Optimizer (gradient decay removed as requested)
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate, betas=(0.9, 0.95), fused=torch.cuda.is_available())
 
         if checkpoint is not None and "optimizer" in checkpoint:
             try:

@@ -78,11 +78,14 @@ class Trainer:
         # Keep unwrapped reference for clean checkpoints (no DDP / compile prefixes)
         self.raw_model = model
 
-        # Compile before DDP (recommended by PyTorch)
-        model = torch.compile(model)
-
+        # DDP first, then compile
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
+            self.ddp_model = model
+        else:
+            self.ddp_model = None
+
+        model = torch.compile(model)
 
         self.model = model
 
@@ -150,7 +153,7 @@ class Trainer:
             y = y.to(self.device, non_blocking=True)
 
             is_accumulating = (micro_step < self.grad_accum_steps - 1)
-            sync_context = self.model.no_sync() if (self.is_distributed and is_accumulating) else nullcontext()
+            sync_context = self.ddp_model.no_sync() if (self.is_distributed and is_accumulating) else nullcontext()
 
             with sync_context:
                 B, T = x.shape
