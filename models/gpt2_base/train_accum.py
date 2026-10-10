@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from itertools import islice
 import math
 import os
 
@@ -9,11 +10,24 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, DistributedSampler, Subset
+from torch.utils.data import DataLoader, DistributedSampler, RandomSampler, Sampler, Subset
 from tqdm import tqdm
 
 from data import CausalLMDataset
 from model import Model
+
+
+class SkipSampler(Sampler):
+    """Yields `sampler`'s indices without the first `skip` (to resume mid-epoch)."""
+
+    def __init__(self, sampler, skip=0):
+        self.sampler, self.skip = sampler, skip
+
+    def __iter__(self):
+        return islice(iter(self.sampler), self.skip, None)
+
+    def __len__(self):
+        return len(self.sampler) - self.skip
 
 
 class Trainer:
@@ -74,6 +88,8 @@ class Trainer:
 
         if checkpoint is not None and "model" in checkpoint:
             model.load_state_dict(checkpoint["model"])
+            if self.is_master:
+                print(f"Resumed model weights from {resume_from} (step {self.global_step:,})")
 
         # Keep unwrapped reference for clean checkpoints (no DDP / compile prefixes)
         self.raw_model = model
@@ -89,22 +105,22 @@ class Trainer:
 
         self.model = model
 
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate, betas=(0.9, 0.95), fused=torch.cuda.is_available())
 
-        if checkpoint is not None and "optimizer" in checkpoint:
-            try:
-                self.optimizer.load_state_dict(checkpoint["optimizer"])
+        reset_opt = getattr(self.cfg, "reset_optimizer", False)
+        if checkpoint is not None:
+            if reset_opt:
                 if self.is_master:
-                    print(
-                        f"Resumed weights & optimizer from {resume_from} "
-                        f"(step {self.global_step:,}, epoch {self.start_epoch + 1})"
-                    )
-            except (ValueError, KeyError) as e:
-                if self.is_master:
-                    print(
-                        f"Resumed model weights from {resume_from}, but optimizer state structure differed ({e}). "
-                        f"Continuing with fresh optimizer from step {self.global_step:,}."
-                    )
+                    print("Notice: Optimizer reset requested. Starting with fresh optimizer states.")
+            elif "optimizer" in checkpoint:
+                try:
+                    self.optimizer.load_state_dict(checkpoint["optimizer"])
+                except (ValueError, KeyError) as e:
+                    if self.is_master:
+                        print(
+                            f"Notice: Optimizer state structure differed ({e}). "
+                            f"Starting with fresh optimizer states."
+                        )
             del checkpoint
 
         # Gradient Accumulation: direct control over batch_size and grad_accum_steps
@@ -137,8 +153,7 @@ class Trainer:
             return next(self.data_iter)
         except (StopIteration, AttributeError):
             self.epoch += 1
-            if self.train_sampler is not None:
-                self.train_sampler.set_epoch(self.epoch)
+            self.train_loader = self.make_train_loader(self.epoch, skip_micro_batches=0)
             self.data_iter = iter(self.train_loader)
             return next(self.data_iter)
 
@@ -235,17 +250,6 @@ class Trainer:
         train_set = Subset(dataset, range(0, len(dataset) - num_val))
         val_set = Subset(dataset, range(len(dataset) - num_val, len(dataset))) if num_val > 0 else None
 
-        train_sampler = (
-            DistributedSampler(
-                train_set,
-                num_replicas=self.world_size,
-                rank=self.rank,
-                shuffle=True,
-                drop_last=True,
-            )
-            if self.is_distributed
-            else None
-        )
         val_sampler = (
             DistributedSampler(
                 val_set,
@@ -266,16 +270,32 @@ class Trainer:
                 "persistent_workers": True,
             }
 
-        train_loader = DataLoader(
-            train_set,
-            batch_size=self.cfg.batch_size,
-            shuffle=(train_sampler is None),
-            sampler=train_sampler,
-            num_workers=num_workers,
-            drop_last=True,
-            pin_memory=torch.cuda.is_available(),
-            **worker_kwargs,
-        )
+        seed = getattr(self.cfg, "seed", 0)
+
+        def make_train_loader(epoch, skip_micro_batches=0):
+            """Deterministic shuffle for this epoch, minus micro-batches already trained on."""
+            if self.is_distributed:
+                sampler = DistributedSampler(
+                    train_set,
+                    num_replicas=self.world_size,
+                    rank=self.rank,
+                    shuffle=True,
+                    seed=seed,
+                    drop_last=True,
+                )
+                sampler.set_epoch(epoch)
+            else:
+                sampler = RandomSampler(train_set, generator=torch.Generator().manual_seed(seed + epoch))
+
+            return DataLoader(
+                train_set,
+                batch_size=self.cfg.batch_size,
+                sampler=SkipSampler(sampler, skip_micro_batches * self.cfg.batch_size),
+                num_workers=num_workers,
+                drop_last=True,
+                pin_memory=torch.cuda.is_available(),
+                **worker_kwargs,
+            )
 
         val_loader = (
             DataLoader(
@@ -292,14 +312,24 @@ class Trainer:
             else None
         )
 
+        self.make_train_loader = make_train_loader
+        micro_batches_per_epoch = len(make_train_loader(0))
+
         # Step-based budget (total optimizer updates)
         total_steps = getattr(self.cfg, "total_steps", None)
-        steps_per_epoch = max(1, len(train_loader) // self.grad_accum_steps)
+        steps_per_epoch = max(1, micro_batches_per_epoch // self.grad_accum_steps)
         if total_steps is None:
             epochs = getattr(self.cfg, "epochs", 1)
             total_steps = steps_per_epoch * epochs
         else:
             epochs = math.ceil(total_steps / steps_per_epoch)
+
+        # Resume position follows from micro-steps completed:
+        total_micro_steps = self.global_step * self.grad_accum_steps
+        self.epoch, skip_micro_steps = divmod(total_micro_steps, micro_batches_per_epoch)
+
+        self.train_loader = self.make_train_loader(self.epoch, skip_micro_batches=skip_micro_steps)
+        self.data_iter = iter(self.train_loader)
 
         if self.global_step >= total_steps:
             if self.is_master:
@@ -317,19 +347,12 @@ class Trainer:
             progress_bar = tqdm(
                 total=total_steps,
                 initial=self.global_step,
-                desc=f"Epoch {self.start_epoch + 1}",
+                desc=f"Epoch {self.epoch + 1}",
                 bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_inv_fmt}{postfix}]",
                 unit="step",
                 colour="green",
                 dynamic_ncols=True,
             )
-
-        self.epoch = self.start_epoch
-        self.train_sampler = train_sampler
-        self.train_loader = train_loader
-        self.data_iter = iter(self.train_loader)
-        if self.train_sampler is not None:
-            self.train_sampler.set_epoch(self.epoch)
 
         while self.global_step < total_steps:
             if self.is_master and progress_bar is not None:

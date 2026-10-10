@@ -85,6 +85,8 @@ class Trainer:
 
         if checkpoint is not None and "model" in checkpoint:
             model.load_state_dict(checkpoint["model"])
+            if self.is_master:
+                print(f"Resumed model weights from {resume_from} (step {self.global_step:,})")
 
         # Keep unwrapped reference for clean checkpoints (no DDP / compile prefixes)
         self.raw_model = model
@@ -100,20 +102,20 @@ class Trainer:
         # Optimizer (gradient decay removed as requested)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate, betas=(0.9, 0.95), fused=torch.cuda.is_available())
 
-        if checkpoint is not None and "optimizer" in checkpoint:
-            try:
-                self.optimizer.load_state_dict(checkpoint["optimizer"])
+        reset_opt = getattr(self.cfg, "reset_optimizer", False)
+        if checkpoint is not None:
+            if reset_opt:
                 if self.is_master:
-                    print(
-                        f"Resumed weights & optimizer from {resume_from} "
-                        f"(step {self.global_step:,})"
-                    )
-            except (ValueError, KeyError) as e:
-                if self.is_master:
-                    print(
-                        f"Resumed model weights from {resume_from}, but optimizer state structure differed ({e}). "
-                        f"Continuing with fresh optimizer from step {self.global_step:,}."
-                    )
+                    print("Notice: Optimizer reset requested. Starting with fresh optimizer states.")
+            elif "optimizer" in checkpoint:
+                try:
+                    self.optimizer.load_state_dict(checkpoint["optimizer"])
+                except (ValueError, KeyError) as e:
+                    if self.is_master:
+                        print(
+                            f"Notice: Optimizer state structure differed ({e}). "
+                            f"Starting with fresh optimizer states."
+                        )
             del checkpoint
 
     def get_lr(self, step, total_steps):

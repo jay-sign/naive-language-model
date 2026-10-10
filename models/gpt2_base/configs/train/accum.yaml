@@ -21,6 +21,7 @@ checkpoint_path: checkpoints/latest.pt
 best_checkpoint_path: checkpoints/best.pt
 resume_from: null
 reset_step: false                # If true, reset step counter to 0 when resuming weights
+reset_optimizer: false           # If true, discard saved optimizer state and start fresh
 
 # DataLoader
 num_workers: 4
