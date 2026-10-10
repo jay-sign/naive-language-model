@@ -79,20 +79,14 @@ class Trainer:
         self.raw_model = model
 
         # Compile before DDP (recommended by PyTorch)
-        if hasattr(torch, "compile"):
-            model = torch.compile(model)
+        model = torch.compile(model)
 
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
 
         self.model = model
 
-        # Optimizer (gradient decay removed as requested)
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=self.cfg.learning_rate,
-            weight_decay=0.0,
-        )
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.cfg.learning_rate)
 
         if checkpoint is not None and "optimizer" in checkpoint:
             try:
@@ -110,25 +104,14 @@ class Trainer:
                     )
             del checkpoint
 
-        # ------------------------------------------------------------------ #
-        # Gradient Accumulation: calculate micro-steps for ~0.5M tokens/step
-        # ------------------------------------------------------------------ #
-        context_window = self.config.model.context_window
-        tokens_per_microbatch = self.cfg.batch_size * self.world_size * context_window
-
-        grad_accum_steps = getattr(self.cfg, "grad_accum_steps", None)
-        if grad_accum_steps is None:
-            target_tokens = getattr(self.cfg, "target_tokens_per_step", 500_000)
-            grad_accum_steps = max(1, round(target_tokens / tokens_per_microbatch))
-
-        self.grad_accum_steps = int(grad_accum_steps)
-        self.tokens_per_step = tokens_per_microbatch * self.grad_accum_steps
+        # Gradient Accumulation: direct control over batch_size and grad_accum_steps
+        self.grad_accum_steps = max(1, int(getattr(self.cfg, "grad_accum_steps", 1)))
 
         if self.is_master:
             print(
-                f"\n[Batch Budget] Gradient Accumulation: {self.grad_accum_steps} micro-steps\n"
-                f"  - Micro-batch: {self.cfg.batch_size} seqs/GPU ({tokens_per_microbatch:,} tokens across {self.world_size} GPU(s))\n"
-                f"  - Effective batch: {self.tokens_per_step:,} tokens/optimizer step ({self.tokens_per_step / 1e6:.2f}M tokens)\n"
+                f"[Batch Setup] batch_size={self.cfg.batch_size}/GPU | "
+                f"grad_accum_steps={self.grad_accum_steps} | "
+                f"world_size={self.world_size}"
             )
 
     def get_lr(self, step, total_steps):
@@ -144,6 +127,50 @@ class Trainer:
 
     def loss_fn(self, preds, labels):
         return nn.functional.cross_entropy(preds, labels)
+
+    def get_batch(self):
+        """Fetch next micro-batch, advancing epoch and re-initializing DataLoader on exhaustion."""
+        try:
+            return next(self.data_iter)
+        except (StopIteration, AttributeError):
+            self.epoch += 1
+            if self.train_sampler is not None:
+                self.train_sampler.set_epoch(self.epoch)
+            self.data_iter = iter(self.train_loader)
+            return next(self.data_iter)
+
+    def train_step(self, total_steps):
+        """Accumulates gradients across grad_accum_steps micro-batches and steps optimizer."""
+        self.optimizer.zero_grad(set_to_none=True)
+        total_loss = 0.0
+
+        for micro_step in range(self.grad_accum_steps):
+            x, y = self.get_batch()
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
+
+            is_accumulating = (micro_step < self.grad_accum_steps - 1)
+            sync_context = self.model.no_sync() if (self.is_distributed and is_accumulating) else nullcontext()
+
+            with sync_context:
+                B, T = x.shape
+                preds = self.model(x)
+                loss = self.loss_fn(
+                    preds.reshape(B * T, preds.shape[-1]),
+                    y.view(B * T),
+                )
+                (loss / self.grad_accum_steps).backward()
+
+            total_loss += loss.item() / self.grad_accum_steps
+
+        lr = self.get_lr(self.global_step, total_steps)
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = lr
+
+        self.optimizer.step()
+        self.global_step += 1
+
+        return total_loss, lr
 
     @torch.no_grad()
     def evaluate(self, val_loader):
@@ -294,85 +321,52 @@ class Trainer:
                 dynamic_ncols=True,
             )
 
-        epoch = self.start_epoch
-        micro_step = 0
-        accum_loss = 0.0
-
-        self.optimizer.zero_grad(set_to_none=True)
+        self.epoch = self.start_epoch
+        self.train_sampler = train_sampler
+        self.train_loader = train_loader
+        self.data_iter = iter(self.train_loader)
+        if self.train_sampler is not None:
+            self.train_sampler.set_epoch(self.epoch)
 
         while self.global_step < total_steps:
-            if train_sampler is not None:
-                train_sampler.set_epoch(epoch)
+            if self.is_master and progress_bar is not None:
+                progress_bar.set_description_str(f"Epoch {self.epoch + 1}")
+
+            loss, lr = self.train_step(total_steps)
 
             if self.is_master and progress_bar is not None:
-                progress_bar.set_description_str(f"Epoch {epoch + 1}")
+                progress_bar.update(1)
+                progress_bar.set_postfix_str(f"loss: {loss:.4f}")
 
-            for x, y in train_loader:
-                if self.global_step >= total_steps:
-                    break
-
-                B, T = x.shape
-
-                # DDP optimization: skip gradient sync over NCCL during intermediate micro-steps
-                is_accumulating = (micro_step + 1) % self.grad_accum_steps != 0
-                sync_context = self.model.no_sync() if (self.is_distributed and is_accumulating) else nullcontext()
-
-                with sync_context:
-                    preds = self.model(x.to(self.device, non_blocking=True))
-                    loss = self.loss_fn(
-                        preds.reshape(B * T, preds.shape[-1]),
-                        y.to(self.device, non_blocking=True).view(B * T),
+            # Periodic evaluation
+            if val_loader is not None and (
+                self.global_step % eval_every == 0 or self.global_step == total_steps
+            ):
+                val_loss = self.evaluate(val_loader)
+                if self.is_master:
+                    ppl = math.exp(min(val_loss, 20))
+                    print(
+                        f"\nStep {self.global_step:,} (epoch {self.epoch + 1}): "
+                        f"val_loss = {val_loss:.4f}, perplexity = {ppl:.2f}"
                     )
-                    # Scale loss so accumulated gradients equal true average
-                    (loss / self.grad_accum_steps).backward()
 
-                accum_loss += loss.item() / self.grad_accum_steps
-                micro_step += 1
+                if val_loss < self.best_val_loss:
+                    self.best_val_loss = val_loss
+                    self.save_checkpoint(self.global_step, self.epoch, path=self.best_checkpoint_path)
+                    if self.is_master and self.best_checkpoint_path:
+                        print(f"Saved best model to {self.best_checkpoint_path}")
 
-                # Step optimizer when full 0.5M tokens are accumulated
-                if micro_step % self.grad_accum_steps == 0:
-                    lr = self.get_lr(self.global_step, total_steps)
-                    for param_group in self.optimizer.param_groups:
-                        param_group["lr"] = lr
-
-                    self.optimizer.step()
-                    self.optimizer.zero_grad(set_to_none=True)
-                    self.global_step += 1
-
-                    if self.is_master and progress_bar is not None:
-                        progress_bar.update(1)
-                        progress_bar.set_postfix_str(f"loss: {accum_loss:.4f}")
-
-                    # Periodic evaluation
-                    if val_loader is not None and (
-                        self.global_step % eval_every == 0 or self.global_step == total_steps
-                    ):
-                        val_loss = self.evaluate(val_loader)
-                        if self.is_master:
-                            ppl = math.exp(min(val_loss, 20))
-                            print(
-                                f"\nStep {self.global_step:,} (epoch {epoch + 1}): "
-                                f"val_loss = {val_loss:.4f}, perplexity = {ppl:.2f}"
-                            )
-
-                        if val_loss < self.best_val_loss:
-                            self.best_val_loss = val_loss
-                            self.save_checkpoint(self.global_step, epoch, path=self.best_checkpoint_path)
-                            if self.is_master and self.best_checkpoint_path:
-                                print(f"Saved best model to {self.best_checkpoint_path}")
-
-                    # Periodic checkpoint save
-                    if self.global_step % save_every == 0 or self.global_step == total_steps:
-                        self.save_checkpoint(self.global_step, epoch, path=self.checkpoint_path)
-                        if self.is_master and self.checkpoint_path:
-                            print(f"Saved latest checkpoint to {self.checkpoint_path}")
-
-                    accum_loss = 0.0
-
-            epoch += 1
+            # Periodic checkpoint save
+            if self.global_step % save_every == 0 or self.global_step == total_steps:
+                self.save_checkpoint(self.global_step, self.epoch, path=self.checkpoint_path)
+                if self.is_master and self.checkpoint_path:
+                    print(f"Saved latest checkpoint to {self.checkpoint_path}")
 
         if progress_bar is not None:
             progress_bar.close()
+
+        if self.is_distributed:
+            dist.barrier()
 
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)

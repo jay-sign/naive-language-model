@@ -1,23 +1,22 @@
-# Training budget (0.5M tokens per step with gradient accumulation)
-target_tokens_per_step: 500_000  # Target tokens per optimizer update (~0.5M tokens)
-# grad_accum_steps: null         # Set an integer to override auto-calculation (e.g. 64)
-total_steps: 2_000               # 2,000 steps * 0.5M tokens = 1 Billion tokens (1B)
-batch_size: 16                   # Micro-batch per GPU (16 seqs * 256 ctx = 4,096 tokens/GPU)
+# Gradient accumulation training config
+total_steps: 2_000               # Total optimizer update steps
+batch_size: 8                    # Micro-batch size per GPU
+grad_accum_steps: 64             # Gradient accumulation steps per optimizer update
 seed: 1337
 
 # Optimizer
 learning_rate: 3e-4              # Peak learning rate
 min_lr: 3e-5                     # Minimum learning rate at end of cosine decay
-warmup_steps: 100                # Linear warmup in optimizer steps (100 steps * 0.5M = 50M tokens)
+warmup_steps: 100                # Linear warmup steps
 
 # Dataset & Validation
 dataset_path: null
 validation_split: 0.05           # Fraction of data reserved for validation (0 disables)
 
-# Periodic Evaluation & Checkpointing (in optimizer steps)
-eval_every_steps: 100            # Evaluate every 100 steps (50M tokens)
+# Periodic Evaluation & Checkpointing
+eval_every_steps: 100            # Evaluate on validation set every N optimizer steps
 eval_batches: 50                 # Limit batches per eval run to avoid stalling (null = full split)
-save_every_steps: 250            # Save checkpoint every 250 steps (125M tokens)
+save_every_steps: 250            # Save checkpoint every N optimizer steps
 checkpoint_path: checkpoints/latest.pt
 best_checkpoint_path: checkpoints/best.pt
 resume_from: null
