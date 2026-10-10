@@ -1,5 +1,6 @@
 import math
 import os
+from itertools import islice
 
 import hydra
 from omegaconf import OmegaConf
@@ -8,11 +9,24 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, DistributedSampler, Subset
+from torch.utils.data import DataLoader, DistributedSampler, RandomSampler, Sampler, Subset
 from tqdm import tqdm
 
 from data import CausalLMDataset
 from model import Model
+
+
+class SkipSampler(Sampler):
+    """Yields `sampler`'s indices without the first `skip` (to resume mid-epoch)."""
+
+    def __init__(self, sampler, skip=0):
+        self.sampler, self.skip = sampler, skip
+
+    def __iter__(self):
+        return islice(iter(self.sampler), self.skip, None)
+
+    def __len__(self):
+        return len(self.sampler) - self.skip
 
 
 class Trainer:
@@ -53,7 +67,6 @@ class Trainer:
         self.best_checkpoint_path = getattr(self.cfg, "best_checkpoint_path", "checkpoints/best.pt")
         resume_from = getattr(self.cfg, "resume_from", None)
         self.global_step = 0
-        self.start_epoch = 0
         self.best_val_loss = float("inf")
 
         checkpoint = None
@@ -65,7 +78,6 @@ class Trainer:
             state_dict = checkpoint.get("state") if isinstance(checkpoint.get("state"), dict) else checkpoint
             reset_step = getattr(self.cfg, "reset_step", False)
             self.global_step = 0 if reset_step else state_dict.get("global_step", 0)
-            self.start_epoch = 0 if reset_step else state_dict.get("epoch", 0)
             self.best_val_loss = float("inf") if reset_step else state_dict.get("best_val_loss", float("inf"))
 
         # Model
@@ -94,7 +106,7 @@ class Trainer:
                 if self.is_master:
                     print(
                         f"Resumed weights & optimizer from {resume_from} "
-                        f"(step {self.global_step:,}, epoch {self.start_epoch + 1})"
+                        f"(step {self.global_step:,})"
                     )
             except (ValueError, KeyError) as e:
                 if self.is_master:
@@ -195,17 +207,6 @@ class Trainer:
         train_set = Subset(dataset, range(0, len(dataset) - num_val))
         val_set = Subset(dataset, range(len(dataset) - num_val, len(dataset))) if num_val > 0 else None
 
-        train_sampler = (
-            DistributedSampler(
-                train_set,
-                num_replicas=self.world_size,
-                rank=self.rank,
-                shuffle=True,
-                drop_last=True,
-            )
-            if self.is_distributed
-            else None
-        )
         val_sampler = (
             DistributedSampler(
                 val_set,
@@ -226,16 +227,37 @@ class Trainer:
                 "persistent_workers": True,
             }
 
-        train_loader = DataLoader(
-            train_set,
-            batch_size=self.cfg.batch_size,
-            shuffle=(train_sampler is None),
-            sampler=train_sampler,
-            num_workers=num_workers,
-            drop_last=True,
-            pin_memory=torch.cuda.is_available(),
-            **worker_kwargs,
-        )
+        seed = getattr(self.cfg, "seed", 0)
+
+        def make_train_loader(epoch, skip_steps=0):
+            """Deterministic shuffle for this epoch, minus batches already trained on."""
+            if self.is_distributed:
+                sampler = DistributedSampler(
+                    train_set,
+                    num_replicas=self.world_size,
+                    rank=self.rank,
+                    shuffle=True,
+                    seed=seed,
+                    drop_last=True,
+                )
+                sampler.set_epoch(epoch)
+            else:
+                sampler = RandomSampler(train_set, generator=torch.Generator().manual_seed(seed + epoch))
+
+            return DataLoader(
+                train_set,
+                batch_size=self.cfg.batch_size,
+                sampler=SkipSampler(sampler, skip_steps * self.cfg.batch_size),
+                num_workers=num_workers,
+                drop_last=True,
+                pin_memory=torch.cuda.is_available(),
+                **worker_kwargs,
+            )
+
+        steps_per_epoch = len(make_train_loader(0))
+
+        # Resume position follows from the step count: which epoch, and how far into it.
+        epoch, skip_steps = divmod(self.global_step, steps_per_epoch)
 
         val_loader = (
             DataLoader(
@@ -256,7 +278,7 @@ class Trainer:
         total_steps = getattr(self.cfg, "total_steps", None)
         if total_steps is None:
             epochs = getattr(self.cfg, "epochs", 1)
-            total_steps = len(train_loader) * epochs
+            total_steps = steps_per_epoch * epochs
 
         if self.global_step >= total_steps:
             if self.is_master:
@@ -274,22 +296,18 @@ class Trainer:
             progress_bar = tqdm(
                 total=total_steps,
                 initial=self.global_step,
-                desc=f"Epoch {self.start_epoch + 1}",
+                desc=f"Epoch {epoch + 1}",
                 bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_inv_fmt}{postfix}]",
                 unit="step",
                 colour="green",
                 dynamic_ncols=True,
             )
 
-        epoch = self.start_epoch
         while self.global_step < total_steps:
-            if train_sampler is not None:
-                train_sampler.set_epoch(epoch)
-
             if self.is_master and progress_bar is not None:
                 progress_bar.set_description_str(f"Epoch {epoch + 1}")
 
-            for x, y in train_loader:
+            for x, y in make_train_loader(epoch, skip_steps):
                 if self.global_step >= total_steps:
                     break
 
@@ -328,6 +346,7 @@ class Trainer:
                         print(f"Saved latest checkpoint to {self.checkpoint_path}")
 
             epoch += 1
+            skip_steps = 0  # only the resumed epoch starts part-way through
 
         if progress_bar is not None:
             progress_bar.close()
