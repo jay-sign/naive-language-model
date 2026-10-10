@@ -118,6 +118,10 @@ class Trainer:
                         )
             del checkpoint
 
+        # TODO (TEMP): Force (0.9, 0.95) on resumed checkpoint - remove once checkpoint has updated betas
+        for param_group in self.optimizer.param_groups:
+            param_group["betas"] = (0.9, 0.95)
+
     def get_lr(self, step, total_steps):
         warmup_steps = getattr(self.cfg, "warmup_steps", None)
         if warmup_steps is None:
