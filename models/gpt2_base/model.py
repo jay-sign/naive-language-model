@@ -186,7 +186,37 @@ class Model(nn.Module):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
 
-    def forward(self, x, cache=None, use_cache=False):
+    def forward(self, x):
+        """Training / evaluation forward: token ids [B, T] -> logits [B, T, V]."""
+        B, T = x.shape
+
+        if T > self.config.context_window:
+            raise ValueError(
+                f"Sequence length {T} exceeds context window "
+                f"{self.config.context_window}."
+            )
+
+        x = self.tok_emb(x)
+
+        # Transformer blocks.
+        for block in self.blocks:
+            x, _ = block(x)
+
+        x = self.norm(x)
+
+        # Vocabulary logits.
+        return self.out(x)
+
+    def forward_cached(self, x, cache=None):
+        """Inference forward with a KV cache.
+
+        x:     new token ids [B, T] (the whole prompt, or one new token).
+        cache: per-block (K, V) from a previous call, or None to start fresh.
+
+        Returns the logits of the LAST position only, shape [B, V] (only that
+        one is ever sampled, so the vocabulary projection of the rest of the
+        prompt is skipped), plus the updated cache.
+        """
         B, T = x.shape
 
         # Number of tokens already stored in the cache.
@@ -220,73 +250,99 @@ class Model(nn.Module):
                 position_offset=position_offset,
             )
 
-            if use_cache:
-                new_cache.append(updated_cache)
+            new_cache.append(updated_cache)
 
         x = self.norm(x)
 
-        # Vocabulary logits.
-        x = self.out(x)
+        # Vocabulary logits for the last position.
+        return self.out(x[:, -1]), new_cache
 
-        if use_cache:
-            return x, new_cache
+    @staticmethod
+    def _sample(logits, temperature, top_k):
+        """Pick the next token id from logits of shape [B, V]. Returns [B, 1]."""
+        # Temperature 0 means greedy decoding.
+        if temperature == 0:
+            return logits.argmax(dim=-1, keepdim=True)
 
-        return x
+        # Temperature
+        logits = logits / temperature
 
-    def generate(self, text: str, tokenizer, max_output_tokens=64, temperature= 1,  top_k=64, stream=False):
+        # Top-K (cannot be larger than the vocabulary)
+        logits, top_k_indices = torch.topk(logits, k=min(top_k, logits.shape[-1]), dim=-1)
+
+        # Convert logits into probabilities
+        probs = torch.softmax(logits, dim=-1)
+
+        # Sample an index inside the Top-K list
+        sampled_idx = torch.multinomial(probs, num_samples=1)
+
+        # Convert Top-K index -> actual vocabulary ID
+        return top_k_indices.gather(dim=-1, index=sampled_idx)
+
+    def generate(self, text: str, tokenizer, max_output_tokens=64, temperature=1, top_k=64, stream=False, eos_token="<|endoftext|>"):
         device = self.tok_emb.weight.device
+        context = self.config.context_window
 
         tokens = torch.tensor([tokenizer.encode(text).ids], dtype=torch.long, device=device)
 
-        if tokens.shape[1] > self.config.context_window:
-            raise ValueError(f"Prompt length ({tokens.shape[1]}) exceeds " f"context window ({self.config.context_window}).")
+        # When the window is full, only the most recent `keep` tokens are
+        # re-fed to the model (this is what lets us generate past the context window).
+        keep = context * 3 // 4
+
+        # Special token used to stop generation (None if the tokenizer lacks it).
+        eos_token_id = tokenizer.token_to_id(eos_token) if eos_token else None
 
         if stream:
-            print(text, end="")
+            print(text, end="", flush=True)
 
-        # # Special token used to stop generation.
-        # eos_token_id = tokenizer.token_to_id("<|endoftext|>")
+        new_ids = []
+        printed = 0
 
         with torch.inference_mode():
-            # Prefill
-            logits, cache = self(tokens, use_cache=True)
+            # Prefill (a longer prompt only keeps its most recent tokens in the window).
+            logits, cache = self.forward_cached(tokens[:, -context:])
 
-            # We only care about the logits for the final prompt token.
-            logits = logits[:, -1, :]
+            for _ in range(max_output_tokens):
+                new_token = self._sample(logits, temperature, top_k)
 
-            while tokens.shape[1]<=self.config.context_window -1:
-                    # Temperature
-                    logits = logits / temperature
+                if new_token.item() == eos_token_id:
+                    break
 
-                    # Top-K
-                    logits, top_k_indices = torch.topk(logits, k=top_k, dim=-1)
+                # Adding to output
+                tokens = torch.cat([tokens, new_token], dim=-1)
+                new_ids.append(new_token.item())
 
-                    # Convert logits into probabilities
-                    probs = torch.softmax(logits, dim=-1)
+                if stream:
+                    # Decode everything generated so far and print only the new part.
+                    # Wait while the text ends in a half-finished UTF-8 character.
+                    new_text = tokenizer.decode(new_ids, skip_special_tokens=False)
+                    if not new_text.endswith("�"):
+                        print(new_text[printed:], end="", flush=True)
+                        printed = len(new_text)
 
-                    # Sample an index inside the Top-K list
-                    sampled_idx = torch.multinomial(probs, num_samples=1)
+                # The last token is never fed back, so skip the useless forward pass.
+                if len(new_ids) == max_output_tokens:
+                    break
 
-                    # Convert Top-K index -> actual vocabulary ID
-                    new_token = top_k_indices.gather(dim=-1, index=sampled_idx)
-
-                    if stream:
-                        print(tokenizer.decode(list(new_token[0]), skip_special_tokens=False),end="")
-
-                    # Adding to output
-                    tokens = torch.cat([tokens, new_token], dim=-1)
-
+                if cache[0][0].shape[2] >= context:
+                    # Window is full: rebuild the cache from the most recent tokens
+                    # (the new token is already part of them).
+                    logits, cache = self.forward_cached(tokens[:, -keep:])
+                else:
                     # Generating new token
-                    logits, cache = self(new_token, cache=cache, use_cache=True)
+                    logits, cache = self.forward_cached(new_token, cache=cache)
 
-                    # We only need the logits for the new token.
-                    logits = logits[:, -1, :]
+        if stream:
+            print(tokenizer.decode(new_ids, skip_special_tokens=False)[printed:], end="", flush=True)
 
         return tokenizer.decode(tokens[0].tolist(), skip_special_tokens=False)
 
     def load(self, weight_path):
         checkpoint = torch.load(weight_path, weights_only=True, map_location=self.tok_emb.weight.device)
-        self.load_state_dict(checkpoint['model'])
+
+        # Checkpoints saved from a torch.compile'd model carry an "_orig_mod." prefix.
+        state_dict = {k.removeprefix("_orig_mod."): v for k, v in checkpoint['model'].items()}
+        self.load_state_dict(state_dict)
         print("Model loaded!")
 
     def print_parameters(self):
@@ -317,10 +373,12 @@ if __name__ == "__main__":
 
     model = Model(config).to(device)
     model.load("datasets/fineweb-edu-100M/model_v1.pt")
+    model.eval()
     print(model.config)
     model.print_parameters()
 
-    model = torch.compile(model)
+    # No torch.compile here: calling .generate() on the compiled wrapper runs the
+    # eager model anyway, and the growing KV cache would trigger recompiles.
 
     text = '''Once upon a time, there was a village'''
 
