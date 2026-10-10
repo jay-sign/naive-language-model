@@ -11,7 +11,7 @@ warmup_steps: 100                # Linear warmup steps
 
 # Dataset & Validation
 dataset_path: null
-validation_split: 0.05           # Fraction of data reserved for validation (0 disables)
+validation_split: 0.01           # Fraction of data reserved for validation (0 disables)
 
 # Periodic Evaluation & Checkpointing
 eval_every_steps: 100            # Evaluate on validation set every N optimizer steps
