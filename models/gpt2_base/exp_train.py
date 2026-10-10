@@ -117,23 +117,23 @@ class Trainer:
     def loss_fn(self, preds, labels):
         return nn.functional.cross_entropy(preds, labels)
 
-    def step(self, x, y, lr):
-        B, T = x.shape
+    def train_step(self, x, y, total_steps):
+        """Perform forward pass, loss calculation, backward, and optimizer step."""
+        lr = self.get_lr(self.global_step, total_steps)
         for param_group in self.optimizer.param_groups:
             param_group["lr"] = lr
 
         self.optimizer.zero_grad(set_to_none=True)
 
+        B, T = x.shape
         preds = self.model(x)
-        preds = preds.reshape(B * T, preds.shape[-1])
-        labels = y.view(B * T)
-        loss = self.loss_fn(preds, labels)
+        loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.view(B * T))
 
         loss.backward()
-
-        # Grad clip removed as requested
         self.optimizer.step()
-        return loss.detach()
+        self.global_step += 1
+
+        return loss.item(), lr
 
     @torch.no_grad()
     def evaluate(self, val_loader):
@@ -293,17 +293,15 @@ class Trainer:
                 if self.global_step >= total_steps:
                     break
 
-                lr = self.get_lr(self.global_step, total_steps)
-                loss = self.step(
+                loss, lr = self.train_step(
                     x.to(self.device, non_blocking=True),
                     y.to(self.device, non_blocking=True),
-                    lr,
+                    total_steps,
                 )
-                self.global_step += 1
 
                 if self.is_master and progress_bar is not None:
                     progress_bar.update(1)
-                    progress_bar.set_postfix_str(f"loss: {loss.item():.4f}")
+                    progress_bar.set_postfix_str(f"loss: {loss:.4f}")
 
                 # Periodic evaluation
                 if val_loader is not None and (
@@ -333,6 +331,9 @@ class Trainer:
 
         if progress_bar is not None:
             progress_bar.close()
+
+        if self.is_distributed:
+            dist.barrier()
 
 
 @hydra.main(config_path="configs", config_name="config", version_base=None)
