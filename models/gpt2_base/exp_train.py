@@ -1,5 +1,6 @@
 import math
 import os
+from contextlib import nullcontext
 from itertools import islice
 
 import hydra
@@ -50,6 +51,16 @@ class Trainer:
         else:
             self.device = torch.device("cpu")
 
+        # Gradient accumulation: global_step counts OPTIMIZER steps, so total_steps, the lr
+        # schedule, eval_every_steps and save_every_steps keep their meaning. Sequences per
+        # optimizer step = batch_size x world_size x grad_accum_steps.
+        self.accum = getattr(self.cfg, "grad_accum_steps", 1)
+        if self.accum < 1:
+            raise ValueError(f"train.grad_accum_steps must be >= 1, got {self.accum}")
+        self.micro = 0          # micro-batches done inside the current optimizer step
+        self._loss_acc = None   # running mean loss of the current optimizer step
+        self._pending_lr = None
+
         # Validate required paths
         for key, path in [
             ("tokenizer.path", self.config.tokenizer.path),
@@ -92,8 +103,10 @@ class Trainer:
         self.raw_model = model
 
         # DDP first, then compile
+        self.ddp = None
         if self.is_distributed:
             model = DDP(model, device_ids=[self.local_rank])
+            self.ddp = model  # kept so no_sync() can skip the all-reduce on non-final micro-batches
 
         model = torch.compile(model)
 
@@ -132,22 +145,41 @@ class Trainer:
         return nn.functional.cross_entropy(preds, labels)
 
     def train_step(self, x, y, total_steps):
-        """Perform forward pass, loss calculation, backward, and optimizer step."""
-        lr = self.get_lr(self.global_step, total_steps)
-        for param_group in self.optimizer.param_groups:
-            param_group["lr"] = lr
+        """Forward + backward for ONE micro-batch.
 
-        self.optimizer.zero_grad(set_to_none=True)
+        Returns None until `grad_accum_steps` micro-batches have been accumulated; on the last
+        one it takes the optimizer step and returns (mean loss, lr).
+        """
+        first = self.micro == 0
+        last = self.micro == self.accum - 1
 
-        B, T = x.shape
-        preds = self.model(x)
-        loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.view(B * T))
+        if first:
+            lr = self.get_lr(self.global_step, total_steps)
+            self._pending_lr = lr
+            for param_group in self.optimizer.param_groups:
+                param_group["lr"] = lr
+            self.optimizer.zero_grad(set_to_none=True)
 
-        loss.backward()
+        # DDP: only all-reduce gradients on the last micro-batch of the optimizer step.
+        sync_context = self.ddp.no_sync() if (self.ddp is not None and not last) else nullcontext()
+        with sync_context:
+            B, T = x.shape
+            preds = self.model(x)
+            loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.view(B * T))
+            (loss / self.accum).backward()  # gradients add up in .grad
+
+        piece = loss.detach() / self.accum
+        self._loss_acc = piece if first else self._loss_acc + piece
+        self.micro += 1
+
+        if not last:
+            return None
+
         self.optimizer.step()
         self.global_step += 1
+        self.micro = 0
 
-        return loss.item(), lr
+        return self._loss_acc.item(), self._pending_lr
 
     @torch.no_grad()
     def evaluate(self, val_loader):
@@ -249,14 +281,21 @@ class Trainer:
             return DataLoader(
                 train_set,
                 batch_size=self.cfg.batch_size,
-                sampler=SkipSampler(sampler, skip_steps * self.cfg.batch_size),
+                # skip_steps counts optimizer steps; each one consumed `accum` micro-batches
+                sampler=SkipSampler(sampler, skip_steps * self.accum * self.cfg.batch_size),
                 num_workers=num_workers,
                 drop_last=True,
                 pin_memory=torch.cuda.is_available(),
                 **worker_kwargs,
             )
 
-        steps_per_epoch = len(make_train_loader(0))
+        micro_batches_per_epoch = len(make_train_loader(0))
+        steps_per_epoch = micro_batches_per_epoch // self.accum  # optimizer steps; a ragged tail is dropped
+        if steps_per_epoch == 0:
+            raise ValueError(
+                f"Only {micro_batches_per_epoch} micro-batches per rank per epoch, fewer than "
+                f"grad_accum_steps={self.accum}. Lower batch_size / grad_accum_steps or use more data."
+            )
 
         # Resume position follows from the step count: which epoch, and how far into it.
         epoch, skip_steps = divmod(self.global_step, steps_per_epoch)
@@ -293,6 +332,13 @@ class Trainer:
         eval_every = getattr(self.cfg, "eval_every_steps", 500)
         save_every = getattr(self.cfg, "save_every_steps", 1000)
 
+        if self.is_master and self.accum > 1:
+            print(
+                f"Gradient accumulation: {self.cfg.batch_size} per rank x {self.world_size} ranks x "
+                f"{self.accum} accumulation = {self.cfg.batch_size * self.world_size * self.accum} "
+                f"sequences per optimizer step, {steps_per_epoch:,} steps/epoch."
+            )
+
         progress_bar = None
         if self.is_master:
             progress_bar = tqdm(
@@ -309,15 +355,20 @@ class Trainer:
             if self.is_master and progress_bar is not None:
                 progress_bar.set_description_str(f"Epoch {epoch + 1}")
 
-            for x, y in make_train_loader(epoch, skip_steps):
+            # Exactly the micro-batches that make up the remaining optimizer steps of this epoch.
+            epoch_batches = islice(make_train_loader(epoch, skip_steps), (steps_per_epoch - skip_steps) * self.accum)
+            for x, y in epoch_batches:
                 if self.global_step >= total_steps:
                     break
 
-                loss, lr = self.train_step(
+                out = self.train_step(
                     x.to(self.device, non_blocking=True),
                     y.to(self.device, non_blocking=True),
                     total_steps,
                 )
+                if out is None:  # still accumulating gradients
+                    continue
+                loss, lr = out
 
                 if self.is_master and progress_bar is not None:
                     progress_bar.update(1)
