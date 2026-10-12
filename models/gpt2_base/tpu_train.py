@@ -110,6 +110,15 @@ class Trainer:
         self.is_master = self.rank == 0
         self.device = device if device is not None else torch_xla.device()
 
+        # Gradient accumulation: global_step counts OPTIMIZER steps, so total_steps, the lr
+        # schedule, eval_every_steps and save_every_steps keep their meaning. Sequences per
+        # optimizer step = batch_size x chips x grad_accum_steps.
+        self.accum = int(getattr(self.cfg, "grad_accum_steps", 1) or 1)
+        if self.accum < 1:
+            raise ValueError(f"train.grad_accum_steps must be >= 1, got {self.accum}")
+        self.micro = 0          # micro-batches done inside the current optimizer step
+        self._loss_acc = None   # running mean loss of the current optimizer step (device tensor)
+
         # Different dropout masks per chip (XLA's default RNG seed is the same everywhere)
         xm.set_rng_state(int(getattr(self.cfg, "seed", 0)) + self.rank)
 
@@ -220,28 +229,46 @@ class Trainer:
         return nn.functional.cross_entropy(preds, labels)
 
     def train_step(self, x, y, total_steps):
-        """Perform forward pass, loss calculation, backward, and optimizer step."""
-        lr = self.get_lr(self.global_step, total_steps)
-        # TPU: a device tensor, not a Python float, so the changing lr never recompiles.
-        lr_tensor = torch.tensor(lr, dtype=torch.float32, device=self.device)
-        for param_group in self.optimizer.param_groups:
-            param_group["lr"] = lr_tensor
+        """Forward + backward for ONE micro-batch.
 
-        self.optimizer.zero_grad(set_to_none=True)
+        Returns None until `grad_accum_steps` micro-batches have been accumulated; on the last
+        one it averages gradients across chips, takes the optimizer step and returns
+        (mean loss tensor, lr).
+        """
+        first = self.micro == 0
+        last = self.micro == self.accum - 1
+
+        if first:
+            lr = self.get_lr(self.global_step, total_steps)
+            self._pending_lr = lr
+            # TPU: a device tensor, not a Python float, so the changing lr never recompiles.
+            lr_tensor = torch.tensor(lr, dtype=torch.float32, device=self.device)
+            for param_group in self.optimizer.param_groups:
+                param_group["lr"] = lr_tensor
+            self.optimizer.zero_grad(set_to_none=True)
 
         B, T = x.shape
         preds = self.model(x)
         loss = self.loss_fn(preds.reshape(B * T, preds.shape[-1]), y.reshape(B * T))
 
-        loss.backward()
-        if self.is_distributed:
-            xm.reduce_gradients(self.optimizer)  # TPU: mean of gradients over all chips (DDP did this)
-        self.optimizer.step()
-        torch_xla.sync()  # TPU: dispatch this step's graph (asynchronous, does not block)
-        self.global_step += 1
-        self._last_lr = lr
+        (loss / self.accum).backward()  # gradients add up in .grad
+        piece = loss.detach() / self.accum
+        self._loss_acc = piece if first else self._loss_acc + piece
+        self.micro += 1
 
-        return loss.detach(), lr  # a device tensor; only read it when it is displayed
+        if not last:
+            torch_xla.sync()  # run this micro-batch now; keeps every graph small
+            return None
+
+        if self.is_distributed:
+            # TPU: mean of gradients over all chips (DDP did this). Once per optimizer step.
+            xm.reduce_gradients(self.optimizer)
+        self.optimizer.step()
+        torch_xla.sync()  # TPU: dispatch the step (asynchronous, does not block)
+        self.global_step += 1
+        self.micro = 0
+        self._last_lr = self._pending_lr
+        return self._loss_acc, self._pending_lr
 
     @torch.no_grad()
     def evaluate(self, val_loader):
@@ -350,14 +377,20 @@ class Trainer:
             return DataLoader(
                 train_set,
                 batch_size=self.cfg.batch_size,
-                sampler=SkipSampler(sampler, skip_steps * self.cfg.batch_size),
+                sampler=SkipSampler(sampler, skip_steps * self.accum * self.cfg.batch_size),
                 num_workers=num_workers,
                 drop_last=True,
                 pin_memory=False,  # TPU: pinned memory is CUDA-only
                 **worker_kwargs,
             )
 
-        steps_per_epoch = len(make_train_loader(0))
+        micro_batches_per_epoch = len(make_train_loader(0))
+        steps_per_epoch = micro_batches_per_epoch // self.accum  # optimizer steps; a ragged tail is dropped
+        if steps_per_epoch == 0:
+            raise ValueError(
+                f"Only {micro_batches_per_epoch} micro-batches per chip per epoch, fewer than "
+                f"grad_accum_steps={self.accum}. Lower batch_size / grad_accum_steps or use more data."
+            )
 
         # Resume position follows from the step count: which epoch, and how far into it.
         epoch, skip_steps = divmod(self.global_step, steps_per_epoch)
@@ -396,8 +429,9 @@ class Trainer:
 
         if self.is_master:
             print(
-                f"Training on {self.world_size} TPU chips: {self.cfg.batch_size} x {self.world_size} "
-                f"sequences per step, {steps_per_epoch:,} steps/epoch. "
+                f"Training on {self.world_size} TPU chips: {self.cfg.batch_size} per chip x {self.world_size} chips "
+                f"x {self.accum} accumulation = {self.cfg.batch_size * self.world_size * self.accum} sequences "
+                f"per optimizer step, {steps_per_epoch:,} steps/epoch. "
                 f"The first steps are slow while XLA compiles."
             )
 
@@ -419,11 +453,15 @@ class Trainer:
                 progress_bar.set_description_str(f"Epoch {epoch + 1}")
 
             # TPU: MpDeviceLoader moves each batch to the chip and cuts the XLA graph.
-            for x, y in pl.MpDeviceLoader(make_train_loader(epoch, skip_steps), self.device):
+            epoch_loader = FirstN(make_train_loader(epoch, skip_steps), (steps_per_epoch - skip_steps) * self.accum)
+            for x, y in pl.MpDeviceLoader(epoch_loader, self.device):
                 if self.global_step >= total_steps:
                     break
 
-                loss, lr = self.train_step(x, y, total_steps)
+                out = self.train_step(x, y, total_steps)
+                if out is None:  # still accumulating gradients
+                    continue
+                loss, lr = out
 
                 if self.is_master and progress_bar is not None:
                     progress_bar.update(1)

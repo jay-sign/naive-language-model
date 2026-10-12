@@ -1,6 +1,7 @@
 # Experimental training config
-total_steps: 10_000           # total training steps
-batch_size: 32                # per GPU
+total_steps: 10_000           # total OPTIMIZER steps (one step = batch_size x chips x grad_accum_steps sequences)
+batch_size: 32                # per chip/GPU, per micro-batch
+grad_accum_steps: 1           # micro-batches accumulated per optimizer step (1 = no accumulation)
 seed: 1337
 
 # Optimizer
