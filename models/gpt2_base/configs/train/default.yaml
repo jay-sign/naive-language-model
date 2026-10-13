@@ -1,39 +1,28 @@
-# Training budget
-total_steps: 100_000          # absolute optimizer-update target for this training lineage
-run_steps: 10_000             # updates to run now; null = continue until total_steps
-batch_size: 32                # per GPU
+# Experimental training config
+total_steps: 10_000           # total OPTIMIZER steps (one step = batch_size x chips x grad_accum_steps sequences)
+batch_size: 32                # per chip/GPU, per micro-batch
+grad_accum_steps: 1           # micro-batches accumulated per optimizer step (1 = no accumulation)
 seed: 1337
 
-# AdamW
+# Optimizer
 learning_rate: 3e-4           # peak learning rate
-min_lr: 3e-5                  # learning rate at the end of cooldown
-weight_decay: 0.1             # matrix weights only; norms and biases are excluded
-betas: [0.9, 0.95]
+min_lr: 3e-5                  # minimum learning rate at end of cosine decay
+warmup_steps: 500             # linear warmup steps
 
-# Learning-rate schedule: warmup -> stable -> explicitly requested final cooldown
-warmup_steps: 500
-cooldown_steps: null          # set to N only when beginning the final N-step cooldown
-
-# Stability
-grad_clip_norm: 1.0           # null disables global gradient-norm clipping
-
-# Dataset
+# Dataset & Validation
 dataset_path: null
-validation_split: 0.01        # fraction of data reserved for validation; 0 disables evaluation
+validation_split: 0.01        # fraction of data reserved for validation (0 disables)
 
-# Evaluation
-eval_every_steps: 500         # evaluate after every N optimizer updates
-eval_batches: 50             # null evaluates the entire validation split
+# Periodic Evaluation & Checkpointing
+eval_every_steps: 500         # evaluate on validation set every N steps
+eval_batches: 50              # limit batches per eval run to avoid stalling (null = full split)
+save_every_steps: 10_000        # save latest checkpoint every N steps
+checkpoint_path: checkpoints/latest.pt
+best_checkpoint_path: checkpoints/best.pt
+resume_from: null
+reset_step: false                # If true, reset step counter to 0 when resuming weights
+reset_optimizer: false           # If true, discard saved optimizer state and start fresh
 
 # DataLoader
 num_workers: 4
 prefetch_factor: 2
-
-# Logging
-log_interval: 10              # steps between live loss updates
-
-# Checkpointing
-save_every_steps: 10_000                   # also save whenever this invocation ends
-checkpoint_path: checkpoints/latest.pt     # latest exact-resume state; null disables
-best_checkpoint_path: checkpoints/best.pt  # lowest validation loss; null disables
-resume_from: null                          # exact training-state checkpoint to resume
