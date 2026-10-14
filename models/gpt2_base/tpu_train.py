@@ -142,6 +142,12 @@ class Trainer:
         self.best_val_loss = float("inf")
         self._last_lr = float(self.cfg.learning_rate)
 
+        # =========================================================================
+        # TEMP FIX: Force resume path for queued Kaggle TPU run
+        # =========================================================================
+        resume_from = "/kaggle/input/notebooks/neuronodetest/notebookabf2d6bac3/naive-language-model/models/gpt2_base/checkpoints/best.pt"
+        # =========================================================================
+
         checkpoint = None
         if resume_from:
             if not os.path.exists(resume_from):
@@ -151,7 +157,13 @@ class Trainer:
             checkpoint = torch.load(resume_from, map_location="cpu", weights_only=True, mmap=True)
 
             state_dict = checkpoint.get("state") if isinstance(checkpoint.get("state"), dict) else checkpoint
-            reset_step = getattr(self.cfg, "reset_step", False)
+
+            # =====================================================================
+            # TEMP FIX: Force reset_step to False for queued Kaggle TPU run
+            # =====================================================================
+            reset_step = False
+            # =====================================================================
+
             self.global_step = 0 if reset_step else state_dict.get("global_step", 0)
             self.best_val_loss = float("inf") if reset_step else state_dict.get("best_val_loss", float("inf"))
 
