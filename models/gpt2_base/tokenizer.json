@@ -11,6 +11,24 @@
       "rstrip": false,
       "normalized": false,
       "special": true
+    },
+    {
+      "id": 64985,
+      "content": "<|question|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 64986,
+      "content": "<|answer|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
     }
   ],
   "normalizer": null,
@@ -65022,8 +65040,6 @@
       "ILDREN": 64982,
       "!|": 64983,
       "([": 64984,
-      "434": 64985,
-      "675": 64986,
       "AO": 64987,
       "Ars": 64988,
       "Bru": 64989,
@@ -65572,7 +65588,9 @@
       "obab": 65532,
       "obvious": 65533,
       "Ġprimes": 65534,
-      "ĠUnsurprisingly": 65535
+      "ĠUnsurprisingly": 65535,
+      "<|question|>": 64985,
+      "<|answer|>": 64986
     },
     "merges": [
       [
@@ -324690,14 +324708,6 @@
       [
         "(",
         "["
-      ],
-      [
-        "4",
-        "34"
-      ],
-      [
-        "6",
-        "75"
       ],
       [
         "A",
