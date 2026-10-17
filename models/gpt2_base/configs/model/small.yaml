@@ -2,7 +2,7 @@ vocab_size: null        # Filled from tokenizer at runtime
 
 emb_dim: 1024           # Token embedding size
 ffn_hidden_dim: 2816    # SwiGLU intermediate dimension (~8/3 * emb_dim)
-context_window: 256     # Maximum sequence length
+context_window: 512     # Maximum sequence length
 num_blocks: 16          # Number of transformer layers
 num_heads: 8            # Attention heads (head_dim = 1024 / 8 = 128)
 rope_theta: 10000.0     # RoPE frequency base
