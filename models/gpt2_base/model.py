@@ -279,7 +279,7 @@ class Model(nn.Module):
         # Convert Top-K index -> actual vocabulary ID
         return top_k_indices.gather(dim=-1, index=sampled_idx)
 
-    def generate(self, text: str, tokenizer, max_output_tokens=64, temperature=1, top_k=64, stream=False, eos_token="<|endoftext|>"):
+    def generate(self, text: str, tokenizer, max_output_tokens=512, temperature=0.7, top_k=40, stream=False, eos_token="<|endoftext|>"):
         device = self.tok_emb.weight.device
         context = self.config.context_window
 
@@ -372,15 +372,20 @@ if __name__ == "__main__":
     config.vocab_size = tokenizer.get_vocab_size()
 
     model = Model(config).to(device)
-    model.load("datasets/fineweb-edu-100M/model_v1.pt")
+    model.load("datasets/fineweb-edu-100M/latest.pt")
+
+    print(model.state_dict()['tok_emb.weight'].shape)
+
     model.eval()
     print(model.config)
     model.print_parameters()
 
-    # No torch.compile here: calling .generate() on the compiled wrapper runs the
-    # eager model anyway, and the growing KV cache would trigger recompiles.
-
-    text = '''Once upon a time, there was a village'''
-
-    output = model.generate(text, tokenizer, max_output_tokens=1024, stream=True)
-    print("\n", len(output))
+    while True:
+        try:
+            text = input("Prompt: ")
+            print("...",end="")
+            output = model.generate(text, tokenizer, max_output_tokens=512, stream=True)
+        except:
+            print("[Interrupted]\n", end="")
+            pass
+        print()
