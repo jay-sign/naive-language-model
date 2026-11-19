@@ -279,7 +279,7 @@ class Model(nn.Module):
         # Convert Top-K index -> actual vocabulary ID
         return top_k_indices.gather(dim=-1, index=sampled_idx)
 
-    def generate(self, text: str, tokenizer, max_output_tokens=512, temperature=0.7, top_k=40, stream=False, eos_token="<|endoftext|>"):
+    def generate(self, text: str, tokenizer, max_output_tokens=512, temperature=0.8, top_k=40, stream=False, eos_token="<|endoftext|>"):
         device = self.tok_emb.weight.device
         context = self.config.context_window
 
