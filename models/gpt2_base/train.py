@@ -213,21 +213,17 @@ class Trainer:
         if not path or not self.is_master:
             return
 
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-
-        state = {
-            "model": self.raw_model.state_dict(),
+        extra_state = {
             "optimizer": self.optimizer.state_dict(),
             "global_step": global_step,
             "epoch": epoch,
             "best_val_loss": self.best_val_loss,
-            "config": OmegaConf.to_container(self.config, resolve=True),
         }
-        tmp_path = path + ".tmp"
-        torch.save(state, tmp_path)
-        os.replace(tmp_path, path)
+        self.raw_model.save_checkpoint(
+            path=path,
+            extra_state=extra_state,
+            config=OmegaConf.to_container(self.config, resolve=True),
+        )
 
     def run(self):
         dataset = CausalLMDataset(

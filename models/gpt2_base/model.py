@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn as nn
 import math
@@ -383,6 +384,59 @@ class Model(nn.Module):
         fresh = self.load_weights(checkpoint["model"])
         print("Model loaded!" + (f" (kept fresh init for: {fresh})" if fresh else ""))
 
+    def save_checkpoint(self, path, extra_state=None, config=None):
+        """Save a clean, portable checkpoint atomically to disk.
+
+        The saved checkpoint dictionary contains:
+          - 'model': cleaned state dict (stripped of module. / _orig_mod. wrapper prefixes)
+          - 'config': model configuration (or custom full config if provided)
+          - any additional key-value pairs passed via extra_state (e.g. optimizer, global_step).
+        """
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
+        if config is None:
+            cfg = self.config
+            if hasattr(cfg, "_content") or type(cfg).__name__ == "DictConfig":
+                try:
+                    from omegaconf import OmegaConf
+                    cfg_dict = OmegaConf.to_container(cfg, resolve=True)
+                except ImportError:
+                    cfg_dict = dict(cfg)
+            elif isinstance(cfg, dict):
+                cfg_dict = cfg
+            elif hasattr(cfg, "__dict__"):
+                cfg_dict = vars(cfg)
+            else:
+                cfg_dict = cfg
+            saved_config = {"model": cfg_dict}
+        else:
+            if hasattr(config, "_content") or type(config).__name__ == "DictConfig":
+                try:
+                    from omegaconf import OmegaConf
+                    saved_config = OmegaConf.to_container(config, resolve=True)
+                except ImportError:
+                    saved_config = dict(config)
+            else:
+                saved_config = config
+
+        checkpoint = {
+            "model": self.clean_state_dict(self.state_dict()),
+            "config": saved_config,
+        }
+
+        if extra_state:
+            checkpoint.update(extra_state)
+
+        tmp_path = path + ".tmp"
+        torch.save(checkpoint, tmp_path)
+        os.replace(tmp_path, path)
+
+    def save(self, path):
+        """Save model weights and config to a checkpoint file."""
+        self.save_checkpoint(path)
+
     @classmethod
     def from_checkpoint(cls, weight_path, vocab_size=None, device="cpu"):
         """Build a model from the config stored in a checkpoint and load its weights.
@@ -390,14 +444,32 @@ class Model(nn.Module):
         vocab_size overrides the stored one (e.g. to take it from the tokenizer);
         if neither is available it is read from the embedding matrix.
         """
-        from omegaconf import OmegaConf
+        try:
+            from omegaconf import OmegaConf
+            has_omegaconf = True
+        except ImportError:
+            has_omegaconf = False
 
         checkpoint = torch.load(weight_path, weights_only=True, map_location=device)
-        config = OmegaConf.create(checkpoint["config"]["model"])
+        raw_cfg = checkpoint["config"]["model"]
+        if has_omegaconf:
+            config = OmegaConf.create(raw_cfg)
+        else:
+            from types import SimpleNamespace
+            config = SimpleNamespace(**raw_cfg) if isinstance(raw_cfg, dict) else raw_cfg
+
         if vocab_size is not None:
             config.vocab_size = vocab_size
-        elif config.get("vocab_size") is None:
-            config.vocab_size = cls.clean_state_dict(checkpoint["model"])["tok_emb.weight"].shape[0]
+        elif getattr(config, "vocab_size", None) is None:
+            state_dict = checkpoint["model"]
+            emb_shape = None
+            for k, v in state_dict.items():
+                if k.endswith("tok_emb.weight"):
+                    emb_shape = v.shape[0]
+                    break
+            if emb_shape is None:
+                emb_shape = cls.clean_state_dict(state_dict)["tok_emb.weight"].shape[0]
+            config.vocab_size = emb_shape
 
         model = cls(config).to(device)
         model.load_weights(checkpoint["model"])

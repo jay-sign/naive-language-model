@@ -314,7 +314,7 @@ class Trainer:
             group["lr"] = float(self._last_lr)  # a plain float, like the GPU checkpoints
 
         state = {
-            "model": self.raw_model.state_dict(),
+            "model": self.raw_model.clean_state_dict(self.raw_model.state_dict()),
             "optimizer": optimizer_state,
             "global_step": global_step,
             "epoch": epoch,
