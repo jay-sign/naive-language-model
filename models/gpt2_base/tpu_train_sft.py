@@ -162,7 +162,7 @@ class Trainer:
         model = Model(config=self.config.model)
 
         if checkpoint is not None and "model" in checkpoint:
-            model.load_state_dict(checkpoint["model"])
+            model.load_weights(checkpoint["model"])
             if self.is_master:
                 print(f"Resumed model weights from {resume_from} (step {self.global_step:,})")
 

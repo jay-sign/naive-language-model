@@ -6,7 +6,6 @@
 import argparse
 
 import torch
-from omegaconf import OmegaConf
 from tokenizers import Tokenizer
 
 from model import Model
@@ -16,11 +15,7 @@ Q, A = "<|question|>", "<|answer|>"
 
 def load(checkpoint, tokenizer_path, device):
     tok = Tokenizer.from_file(tokenizer_path)
-    ckpt = torch.load(checkpoint, map_location=device, weights_only=True)
-    cfg = OmegaConf.create(ckpt["config"]["model"])
-    cfg.vocab_size = tok.get_vocab_size()
-    model = Model(cfg).to(device)
-    model.load_state_dict({k.removeprefix("_orig_mod."): v for k, v in ckpt["model"].items()})
+    model = Model.from_checkpoint(checkpoint, vocab_size=tok.get_vocab_size(), device=device)
     return model.eval(), tok
 
 

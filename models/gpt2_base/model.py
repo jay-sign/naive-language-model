@@ -337,13 +337,71 @@ class Model(nn.Module):
 
         return tokenizer.decode(tokens[0].tolist(), skip_special_tokens=False)
 
-    def load(self, weight_path):
-        checkpoint = torch.load(weight_path, weights_only=True, map_location=self.tok_emb.weight.device)
+    # ------------------------------------------------------------------
+    # Loading weights. load_state_dict is left as plain PyTorch; every script
+    # (trainers, chat, demo) calls load_weights instead, so changing how
+    # weights are loaded is a one-place edit.
+    # ------------------------------------------------------------------
 
-        # Checkpoints saved from a torch.compile'd model carry an "_orig_mod." prefix.
-        state_dict = {k.removeprefix("_orig_mod."): v for k, v in checkpoint['model'].items()}
-        self.load_state_dict(state_dict)
-        print("Model loaded!")
+    # State-dict keys that may be absent from an older checkpoint and are then
+    # left at their fresh initialisation (e.g. a newly added parameter).
+    # Empty means every key is required.
+    OPTIONAL_KEYS = ()
+
+    @staticmethod
+    def clean_state_dict(state_dict):
+        """Strip wrapper prefixes: '_orig_mod.' (torch.compile) and 'module.' (DDP)."""
+        prefixes = ("module.", "_orig_mod.")
+        cleaned = {}
+        for key, value in state_dict.items():
+            while key.startswith(prefixes):  # wrappers can nest
+                key = key.removeprefix("module.").removeprefix("_orig_mod.")
+            cleaned[key] = value
+        return cleaned
+
+    def load_weights(self, state_dict):
+        """Load a state dict (wrapper prefixes allowed) into this model.
+
+        Raises RuntimeError on missing / unexpected keys (except OPTIONAL_KEYS)
+        and on shape mismatches. Returns the list of OPTIONAL_KEYS that were
+        absent and keep their fresh initialisation, so callers can log them.
+        """
+        result = self.load_state_dict(self.clean_state_dict(state_dict), strict=False)
+
+        missing = [k for k in result.missing_keys if k not in self.OPTIONAL_KEYS]
+        if missing or result.unexpected_keys:
+            raise RuntimeError(
+                "Checkpoint does not match the model.\n"
+                f"  missing keys:    {missing}\n"
+                f"  unexpected keys: {list(result.unexpected_keys)}"
+            )
+        return [k for k in result.missing_keys if k in self.OPTIONAL_KEYS]
+
+    def load(self, weight_path):
+        """Load model weights from a checkpoint file into this model."""
+        checkpoint = torch.load(weight_path, weights_only=True, map_location=self.tok_emb.weight.device)
+        fresh = self.load_weights(checkpoint["model"])
+        print("Model loaded!" + (f" (kept fresh init for: {fresh})" if fresh else ""))
+
+    @classmethod
+    def from_checkpoint(cls, weight_path, vocab_size=None, device="cpu"):
+        """Build a model from the config stored in a checkpoint and load its weights.
+
+        vocab_size overrides the stored one (e.g. to take it from the tokenizer);
+        if neither is available it is read from the embedding matrix.
+        """
+        from omegaconf import OmegaConf
+
+        checkpoint = torch.load(weight_path, weights_only=True, map_location=device)
+        config = OmegaConf.create(checkpoint["config"]["model"])
+        if vocab_size is not None:
+            config.vocab_size = vocab_size
+        elif config.get("vocab_size") is None:
+            config.vocab_size = cls.clean_state_dict(checkpoint["model"])["tok_emb.weight"].shape[0]
+
+        model = cls(config).to(device)
+        model.load_weights(checkpoint["model"])
+        return model
 
     def print_parameters(self):
         """Print total and trainable parameter counts."""
