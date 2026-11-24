@@ -1,0 +1,15 @@
+vocab_size: null        # Filled from tokenizer at runtime
+
+emb_dim: 1024           # Token embedding size
+ffn_hidden_dim: 2816    # SwiGLU intermediate dimension (~8/3 * emb_dim)
+context_window: 512     # Maximum sequence length
+num_blocks: 16          # Number of transformer layers
+num_heads: 8            # Attention heads (head_dim = 1024 / 8 = 128)
+rope_theta: 10000.0     # RoPE frequency base
+
+# Memory layer (product-key memory): sub_keys**2 slots, applied right after block `memory_after_block`
+memory_after_block: 7   # middle of the 16 blocks (null = no memory = plain gpt2_base)
+memory_sub_keys: 320    # 320 x 320 = 102,400 slots
+memory_heads: 8         # independent searches per token
+memory_key_dim: 128     # query/key size per head (split in two halves of 64)
+memory_topk: 32         # slots read per head per token (8 heads x 32 = 256 slots per token)

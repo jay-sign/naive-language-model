@@ -1,0 +1,14 @@
+vocab_size: null
+
+emb_dim: 768
+ffn_hidden_dim: 2048
+context_window: 128
+num_blocks: 8
+num_heads: 8
+rope_theta: 10000.0
+
+# Looped middle layers: blocks = [prelude | core (looped) | coda]
+prelude_blocks: 2
+coda_blocks: 2          # core = 8 - 2 - 2 = 4 blocks, looped
+max_loops: 4
+loops: 2

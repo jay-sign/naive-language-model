@@ -1,0 +1,15 @@
+vocab_size: null
+
+emb_dim: 768
+ffn_hidden_dim: 2048
+context_window: 128
+num_blocks: 8
+num_heads: 8
+rope_theta: 10000.0
+
+# Memory layer (tiny, for smoke tests): 64 x 64 = 4,096 slots
+memory_after_block: 3
+memory_sub_keys: 64
+memory_heads: 4
+memory_key_dim: 64
+memory_topk: 16

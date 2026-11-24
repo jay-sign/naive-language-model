@@ -1,0 +1,35 @@
+# Looped-model training config (continues from a trained gpt2_base checkpoint)
+total_steps: 5_000            # total OPTIMIZER steps (one step = batch_size x chips x grad_accum_steps sequences)
+batch_size: 32                # per chip/GPU, per micro-batch
+grad_accum_steps: 1           # micro-batches accumulated per optimizer step (1 = no accumulation)
+seed: 2027                    # NOT the base run's seed: with reset_step the data shuffle then differs
+
+# Optimizer
+learning_rate: 1e-4           # peak learning rate (lower than pretraining: the model is already trained)
+min_lr: 1e-5                  # minimum learning rate at end of cosine decay
+warmup_steps: 200             # linear warmup steps
+
+# Dataset & Validation
+dataset_path: null
+validation_split: 0.01        # fraction of data reserved for validation (0 disables)
+
+# Periodic Evaluation & Checkpointing
+eval_every_steps: 500         # evaluate on validation set every N steps
+eval_batches: 50              # limit batches per eval run to avoid stalling (null = full split)
+save_every_steps: 1_000         # save latest checkpoint every N steps
+checkpoint_path: checkpoints/latest.pt
+best_checkpoint_path: checkpoints/best.pt
+resume_from: ../gpt2_base/checkpoints/latest.pt   # trained gpt2_base checkpoint (loop_gates start at 0)
+reset_step: true                 # If true, reset step counter to 0 when resuming weights
+reset_optimizer: true            # If true, discard saved optimizer state and start fresh
+
+# DataLoader
+num_workers: 4
+prefetch_factor: 2
+
+# Looped core
+loop_choices: [2, 3, 4]       # each optimizer step uses a random loop count from this list (with DDP all must be >= 2)
+bptt: 2                       # only the last N loops get gradients through the core (null = all loops)
+gate_lr_mult: 10.0            # LR multiplier for loop_gates (they start at 0 and would otherwise open slowly)
+eval_loops: null              # loop count for the headline val loss / best checkpoint (null = model.loops)
+eval_all_loops: true          # also report val loss for every loop count 1..max_loops at each evaluation
