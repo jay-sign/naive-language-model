@@ -53,7 +53,8 @@ with torch.no_grad():
     h = mem.norm(torch.randn(20, 64))
     idx, w = mem.select(h)
     q = mem.split_query(h)                                              # [N, H, 2, half]
-    s = torch.einsum("nhcd,chkd->nhck", q, mem.keys.float())            # [N, H, 2, n]
+    keys = torch.nn.functional.normalize(mem.keys.float(), dim=-1)      # [2, H, n, half]
+    s = torch.einsum("nhcd,chkd->nhck", q, keys)                        # [N, H, 2, n]
     full = (s[:, :, 0, :, None] + s[:, :, 1, None, :]).flatten(-2)      # [N, H, n*n]; slot = a*n + b
     best, best_idx = full.topk(mem.topk, dim=-1)
     assert torch.equal(idx.sort(-1).values, best_idx.sort(-1).values), "search missed the true top-k"
@@ -88,11 +89,39 @@ assert all(p.grad is None for n, p in m.named_parameters() if not n.startswith("
 print(f"5. only memory.* trains; {rows}/{mem.num_slots} value rows got gradient from this batch")
 
 # 6. optimizer groups
-groups = m.optimizer_param_groups(value_lr_mult=5.0)
+groups = m.optimizer_param_groups(value_lr_mult=5.0, gate_lr_mult=10.0)
 ids = [id(p) for gr in groups for p in gr["params"]]
 assert len(ids) == len(set(ids)) == len([p for p in m.parameters() if p.requires_grad])
+assert any(gr["lr_mult"] == 10.0 for gr in groups)
 print("6. optimizer groups OK:", [(len(gr["params"]), gr["lr_mult"]) for gr in groups])
 
 # 7. report
 print("7.", m.memory_report(x).strip())
+
+# 8. anisotropic input slot diversity + pre-gate output scale
+shared_bias = torch.randn(1, 64) * 3.0
+m.train()
+with torch.no_grad():
+    for _ in range(40):
+        h_aniso = mem.norm(shared_bias + torch.randn(256, 64) * 0.5)
+        mem.select(h_aniso)  # warm up query_bn running stats (0.9^40 -> 98.5% converged)
+m.eval()
+with torch.no_grad():
+    h_aniso = mem.norm(shared_bias + torch.randn(512, 64) * 0.5)
+    idx_a, w_a = mem.select(h_aniso)
+    flat_a = idx_a.reshape(-1)
+    counts_a = torch.zeros(mem.num_slots).scatter_add_(0, flat_a, torch.ones_like(flat_a, dtype=torch.float))
+    used_a = (counts_a > 0).float().mean().item()
+    p_a = counts_a / counts_a.sum()
+    even_a = torch.exp(-(p_a * torch.log(p_a.clamp_min(1e-12))).sum()).item() / mem.num_slots
+    assert used_a > 0.80 and even_a > 0.50, f"slot collapse on anisotropic input: used={used_a:.3f}, even={even_a:.3f}"
+
+    out_bag = torch.nn.functional.embedding_bag(
+        idx_a.reshape(h_aniso.shape[0], -1), mem.values.weight,
+        per_sample_weights=w_a.reshape(h_aniso.shape[0], -1).to(mem.values.weight.dtype), mode="sum"
+    )
+    pre_gate = mem.out_proj(mem.val_norm(out_bag).float() * torch.nn.functional.silu(mem.gate_proj(h_aniso).float()))
+    pre_rms = pre_gate.pow(2).mean().sqrt().item()
+    assert pre_rms > 0.05, f"pre-gate output too small: {pre_rms:.5f}"
+print(f"8. anisotropic check OK: used={used_a:.1%}, even={even_a:.1%}, pre_gate_rms={pre_rms:.3f}")
 print("ALL CHECKS PASSED")

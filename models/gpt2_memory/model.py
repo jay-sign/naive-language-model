@@ -153,9 +153,9 @@ class ProductKeyMemory(nn.Module):
     Product keys: every slot is a pair (a, b) of two sub-keys, so `sub_keys`**2 slots
     (320 -> 102,400) are searched with only 2 * sub_keys comparisons per head.
 
-      hidden -> RMSNorm -> query (per head, split in two halves, each RMS-normalised)
-             -> best `topk` slots per head (exact top-k over the product keys)
-             -> softmax over their scores -> weighted sum of the slot vectors (all heads)
+      hidden -> RMSNorm -> query -> BatchNorm1d (centers across tokens) -> split & RMSNorm
+             -> best `topk` slots per head (exact top-k over L2-normalized product keys)
+             -> softmax over their scores -> weighted sum of slot vectors -> RMSNorm
              -> x SiLU(Linear(hidden))   (input-dependent gate)
              -> output projection -> x learned per-channel `gate` (starts at 0)
 
@@ -174,25 +174,40 @@ class ProductKeyMemory(nn.Module):
 
         self.norm = nn.RMSNorm(emb_dim, eps=1e-6)
         self.query = nn.Linear(emb_dim, heads * key_dim, bias=False)
+        # Center queries across tokens so anisotropic transformer hidden states don't
+        # collapse onto a tiny fraction of slots (Lample et al. 2019; PEER 2024).
+        self.query_bn = nn.BatchNorm1d(heads * key_dim, affine=False)
         self.query_norm = nn.RMSNorm(self.half, eps=1e-6)   # keeps score scale (and slot usage) stable
-        # Sub-keys: [which half, head, sub_key, half_dim]. Unit-ish scores at init.
+        # Sub-keys: [which half, head, sub_key, half_dim]. Normalized in select() to prevent
+        # winner-take-all norm inflation while keeping unit score variance at init.
         self.keys = nn.Parameter(torch.randn(2, heads, sub_keys, self.half) / math.sqrt(self.half))
         self.values = nn.Embedding(self.num_slots, emb_dim)
+        self.val_norm = nn.RMSNorm(emb_dim, eps=1e-6)       # restore value scale before gating
         self.gate_proj = nn.Linear(emb_dim, emb_dim, bias=False)
         self.out_proj = nn.Linear(emb_dim, emb_dim, bias=False)
         # Zero => no effect at first. out_proj stays non-zero, so the gate still gets a gradient.
         self.gate = nn.Parameter(torch.zeros(emb_dim))
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        """Scale-invariant PKM initialisation (Lample et al. 2019; UltraMem 2024)."""
+        std = 1.0 / math.sqrt(self.norm.normalized_shape[0])
+        nn.init.normal_(self.query.weight, mean=0.0, std=std)
+        nn.init.normal_(self.values.weight, mean=0.0, std=std)
+        nn.init.normal_(self.gate_proj.weight, mean=0.0, std=std)
+        nn.init.normal_(self.out_proj.weight, mean=0.0, std=std)
 
     def split_query(self, h):
-        """h: normalised hidden [N, D] -> queries [N, heads, 2, half] (float32)."""
-        q = self.query(h).float().view(-1, self.heads, 2, self.half)
+        """h: normalised hidden [N, D] -> centered, normalised queries [N, heads, 2, half] (float32)."""
+        q = self.query_bn(self.query(h).float()).view(-1, self.heads, 2, self.half)
         return self.query_norm(q)
 
     def select(self, h):
         """h: normalised hidden [N, D] -> (slot ids [N, heads, topk], weights [N, heads, topk])."""
         k, n = self.topk, self.sub_keys
         q = self.split_query(h)
-        scores = torch.einsum("nhcd,chkd->nhck", q, self.keys.float())      # [N, H, 2, n]
+        keys = F.normalize(self.keys.float(), dim=-1)                       # [2, H, n, half]
+        scores = torch.einsum("nhcd,chkd->nhck", q, keys)                   # [N, H, 2, n]
         top_s, top_i = scores.topk(k, dim=-1)                               # [N, H, 2, k]
         # Best k pairs among the k x k combinations (exact: the global top-k of the
         # full n x n grid always lies inside the per-half top-k).
@@ -211,7 +226,7 @@ class ProductKeyMemory(nn.Module):
             idx.reshape(B * T, -1), self.values.weight,
             per_sample_weights=w.reshape(B * T, -1).to(self.values.weight.dtype), mode="sum",
         )
-        out = out * F.silu(self.gate_proj(h).float())
+        out = self.val_norm(out).float() * F.silu(self.gate_proj(h).float())
         out = self.out_proj(out.to(x.dtype))
         return (self.gate * out).view(B, T, D)
 
@@ -254,6 +269,8 @@ class Model(nn.Module):
         self.tok_emb.weight = self.out.weight
 
         self.apply(self._init_weights)
+        if self.memory is not None:
+            self.memory.reset_parameters()
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -581,15 +598,17 @@ class Model(nn.Module):
         for name, p in self.named_parameters():
             p.requires_grad_(name.startswith("memory."))
 
-    def optimizer_param_groups(self, value_lr_mult=1.0, memory_lr_mult=1.0):
+    def optimizer_param_groups(self, value_lr_mult=1.0, memory_lr_mult=1.0, gate_lr_mult=1.0):
         """Optimizer groups over the TRAINABLE parameters only. Trainers multiply the
         scheduled LR by group['lr_mult'].  Memory parameters get no weight decay."""
-        base, values, memory = [], [], []
+        base, values, gate, memory = [], [], [], []
         for name, p in self.named_parameters():       # tied weights appear once
             if not p.requires_grad:
                 continue
             if name == "memory.values.weight":
                 values.append(p)
+            elif name == "memory.gate":
+                gate.append(p)
             elif name.startswith("memory."):
                 memory.append(p)
             else:
@@ -601,6 +620,8 @@ class Model(nn.Module):
             groups.append({"params": memory, "lr_mult": float(memory_lr_mult), "weight_decay": 0.0})
         if values:
             groups.append({"params": values, "lr_mult": float(value_lr_mult), "weight_decay": 0.0})
+        if gate:
+            groups.append({"params": gate, "lr_mult": float(gate_lr_mult), "weight_decay": 0.0})
         return groups
 
     @torch.no_grad()

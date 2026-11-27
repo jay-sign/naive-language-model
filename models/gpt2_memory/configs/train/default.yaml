@@ -1,14 +1,14 @@
 # Memory-layer training config (trains ONLY the memory on top of a trained gpt2_base checkpoint)
 # tokens seen = total_steps x batch_size x chips x grad_accum_steps x context_window  -> set total_steps for your budget
-total_steps: 20_000           # total OPTIMIZER steps (one step = batch_size x chips x grad_accum_steps sequences)
-batch_size: 32                # per chip/GPU, per micro-batch
+total_steps: 10_500           # total OPTIMIZER steps (one step = batch_size x chips x grad_accum_steps sequences)
+batch_size: 16                # per chip/GPU, per micro-batch
 grad_accum_steps: 1           # micro-batches accumulated per optimizer step (1 = no accumulation)
 seed: 2027                    # not the base run's seed: with reset_step the data shuffle then differs
 
 # Optimizer
 learning_rate: 2e-4           # peak learning rate (starting guess, tune it)
 min_lr: 2e-5                  # minimum learning rate at end of cosine decay
-warmup_steps: 500             # linear warmup steps
+warmup_steps: 300             # linear warmup steps
 
 # Dataset & Validation
 dataset_path: null
@@ -31,4 +31,5 @@ prefetch_factor: 2
 # Memory layer
 freeze_base: true             # train ONLY the memory layer; set false to also train the base (e.g. a joint fine-tune, or SFT)
 memory_value_lr_mult: 5.0     # LR multiplier for the big value table (each slot gets few updates) - starting guess
-memory_lr_mult: 1.0           # LR multiplier for the other memory parts (keys, query, gates)
+memory_lr_mult: 1.0           # LR multiplier for the other memory parts (keys, query, projections)
+memory_gate_lr_mult: 10.0     # LR multiplier for memory.gate (starts at 0 and would otherwise open slowly)

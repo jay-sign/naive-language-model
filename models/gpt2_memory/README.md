@@ -10,12 +10,14 @@
 
 How a token reads the memory (`ProductKeyMemory` in `model.py`):
 
-1. RMSNorm the hidden state, project it to a query per head (8 heads), split into two halves,
-   RMS-normalise each half (keeps scores - and slot usage - stable).
-2. Each half is compared with its own 320 sub-keys; the best 32 of each are combined and the
-   best 32 pairs kept. A pair (a, b) is slot `a*320 + b`, so 102,400 slots are searched with
-   640 comparisons per head. The search is exact (checked against brute force).
-3. Softmax over the 32 scores, weighted sum of the slot vectors, all heads summed.
+1. RMSNorm the hidden state, project it to a query per head (8 heads), center queries across
+   tokens with BatchNorm1d (prevents anisotropic collapse onto a few slots), split into two
+   halves, and RMS-normalise each half.
+2. Each half is compared with its own 320 L2-normalised sub-keys; the best 32 of each are
+   combined and the best 32 pairs kept. A pair (a, b) is slot `a*320 + b`, so 102,400 slots
+   are searched with 640 comparisons per head. The search is exact (checked against brute force).
+3. Softmax over the 32 scores, weighted sum of the slot vectors (all heads summed), RMSNorm
+   to restore value scale.
 4. Multiply by SiLU(Linear(hidden)) (input-dependent gate), project, scale by a learned
    per-channel `gate` that **starts at 0**, add to the residual stream.
 
@@ -55,7 +57,8 @@ Each evaluation prints the usual validation loss plus a memory health line:
 | `memory_heads`, `memory_key_dim`, `memory_topk` | model | searches per token, query size per head, slots read per head |
 | `freeze_base` | train | true = train only the memory layer. Set false for a joint fine-tune or for SFT |
 | `memory_value_lr_mult` | train | LR multiplier for the value table |
-| `memory_lr_mult` | train | LR multiplier for the other memory parts |
+| `memory_lr_mult` | train | LR multiplier for the other memory parts (keys, query, projections) |
+| `memory_gate_lr_mult` | train | LR multiplier for `memory.gate` (starts at 0) |
 
 Training memory: the value table has `slots x emb_dim` parameters (~105M for 100k slots, ~1B for
 1M slots); gradients are dense, and AdamW keeps two more copies. The search itself allocates

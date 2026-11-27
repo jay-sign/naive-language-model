@@ -125,6 +125,7 @@ class Trainer:
         self.optimizer = torch.optim.AdamW(self.raw_model.optimizer_param_groups(
                 value_lr_mult=getattr(self.cfg, "memory_value_lr_mult", 1.0),
                 memory_lr_mult=getattr(self.cfg, "memory_lr_mult", 1.0),
+                gate_lr_mult=getattr(self.cfg, "memory_gate_lr_mult", 1.0),
             ), lr=self.cfg.learning_rate, betas=(0.9, 0.95), fused=torch.cuda.is_available())
 
         reset_opt = getattr(self.cfg, "reset_optimizer", False)
